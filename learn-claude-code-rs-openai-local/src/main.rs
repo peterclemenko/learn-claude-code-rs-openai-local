@@ -8,6 +8,7 @@ mod permission;
 pub mod prompt;
 mod skills;
 mod subagent;
+pub mod tasks;
 mod telemetry;
 #[cfg(test)]
 mod test_telemetry;

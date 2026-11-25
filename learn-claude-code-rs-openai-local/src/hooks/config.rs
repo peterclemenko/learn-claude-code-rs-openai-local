@@ -14,6 +14,13 @@ pub(crate) enum HookEvent {
     Recovery,
     SubagentStart,
     SubagentStop,
+    TaskCreated,
+    TaskBlocked,
+    TaskUpdated,
+    TaskStatusChanged,
+    TaskCompleted,
+    TaskUnblocked,
+    TaskDeleted,
 }
 
 impl HookEvent {
@@ -28,6 +35,13 @@ impl HookEvent {
             Self::Recovery => "Recovery",
             Self::SubagentStart => "SubagentStart",
             Self::SubagentStop => "SubagentStop",
+            Self::TaskCreated => "TaskCreated",
+            Self::TaskBlocked => "TaskBlocked",
+            Self::TaskUpdated => "TaskUpdated",
+            Self::TaskStatusChanged => "TaskStatusChanged",
+            Self::TaskCompleted => "TaskCompleted",
+            Self::TaskUnblocked => "TaskUnblocked",
+            Self::TaskDeleted => "TaskDeleted",
         }
     }
 }

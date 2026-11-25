@@ -33,6 +33,10 @@ use crate::{
     prompt::PromptManager,
     skills::SkillRegistry,
     subagent::DelegateTaskTool,
+    tasks::{
+        TaskBackend, TaskFilter, TaskStatus, build_task_system_from_config,
+        config::TaskSystemConfig, hooked_backend,
+    },
     tools::{BashTool, ReadFileTool, TodoTool, ToolRegistry},
     types::{AgentRonConfig, SubagentConfig, TodoState, toon_table},
 };
@@ -74,6 +78,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) permissions: Arc<Mutex<PermissionManager>>,
     pub(crate) hooks: Arc<HookDispatcher>,
     pub(crate) memory: Arc<dyn MemoryBackend>,
+    pub(crate) tasks: Arc<dyn TaskBackend>,
     pub(crate) prompts: Arc<PromptManager>,
 }
 
@@ -92,6 +97,7 @@ pub struct Agent {
     hooks: Arc<HookDispatcher>,
     recovery: Arc<ErrorRecoveryEngine>,
     memory: Arc<dyn MemoryBackend>,
+    tasks: Arc<dyn TaskBackend>,
     prompts: Arc<PromptManager>,
 }
 
@@ -105,6 +111,8 @@ impl Agent {
         compaction_config.validate()?;
         let memory_config = MemorySystemConfig::load_or_default("config/memory.ron")?;
         let memory = build_memory_from_config(&memory_config)?;
+        let task_config = TaskSystemConfig::load_or_default("config/tasks.ron")?;
+        let tasks = build_task_system_from_config(&task_config)?;
         let context_window_provider =
             Arc::new(OllamaContextWindowProvider::new(&config.ollama_base_url));
         let client = Arc::new(OpenAiChatCompletionClient {
@@ -122,6 +130,7 @@ impl Agent {
             compaction_config,
             Arc::new(Mutex::new(PermissionManager::load("config/permissions")?)),
             memory,
+            tasks,
             prompts,
         )
     }
@@ -146,6 +155,7 @@ impl Agent {
             CompactionConfig::default(),
             Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
             Arc::new(NoopMemoryBackend),
+            Arc::new(crate::tasks::NoopTaskBackend),
             prompts,
         )
     }
@@ -158,6 +168,7 @@ impl Agent {
         compaction_config: CompactionConfig,
         permissions: Arc<Mutex<PermissionManager>>,
         memory: Arc<dyn MemoryBackend>,
+        tasks: Arc<dyn TaskBackend>,
         prompts: Arc<PromptManager>,
     ) -> Result<Self> {
         let skills = Arc::new(SkillRegistry::load_dir(&config.skills_dir)?);
@@ -170,6 +181,7 @@ impl Agent {
             compaction_config,
             permissions,
             memory,
+            tasks,
             prompts,
         )
     }
@@ -183,11 +195,12 @@ impl Agent {
         compaction_config: CompactionConfig,
         permissions: Arc<Mutex<PermissionManager>>,
         memory: Arc<dyn MemoryBackend>,
+        tasks: Arc<dyn TaskBackend>,
         prompts: Arc<PromptManager>,
     ) -> Result<Self> {
         let recovery_config = ErrorRecoveryConfig::load_or_default("config/error_recovery.ron")?;
         let recovery = Arc::new(ErrorRecoveryEngine::new(recovery_config)?);
-        let hooks = if Path::new("config/hooks.ron").exists() {
+        let hooks = Arc::new(if Path::new("config/hooks.ron").exists() {
             HookConfig::load("config/hooks.ron")
                 .map(HookDispatcher::from_config)
                 .unwrap_or_else(|error| {
@@ -196,7 +209,8 @@ impl Agent {
                 })
         } else {
             HookDispatcher::disabled()
-        };
+        });
+        let tasks = hooked_backend(tasks, Arc::clone(&hooks));
         let runtime = AgentRuntime {
             client,
             context_window_provider,
@@ -205,8 +219,9 @@ impl Agent {
             subagents: Arc::new(config.subagents.clone()),
             skills,
             permissions,
-            hooks: Arc::new(hooks),
+            hooks,
             memory,
+            tasks,
             prompts: Arc::clone(&prompts),
         };
         let allowed_tools = config.allowed_tools.clone();
@@ -244,6 +259,21 @@ impl Agent {
                 "memory" => {
                     tools.register(crate::tools::MemoryTool::new(Arc::clone(&runtime.memory)))
                 }
+                "task_create" => tools.register(crate::tools::TaskManagementTool::create(
+                    Arc::clone(&runtime.tasks),
+                )),
+                "task_get" => tools.register(crate::tools::TaskManagementTool::get(Arc::clone(
+                    &runtime.tasks,
+                ))),
+                "task_list" => tools.register(crate::tools::TaskManagementTool::list(Arc::clone(
+                    &runtime.tasks,
+                ))),
+                "task_update" => tools.register(crate::tools::TaskManagementTool::update(
+                    Arc::clone(&runtime.tasks),
+                )),
+                "task_delete" => tools.register(crate::tools::TaskManagementTool::delete(
+                    Arc::clone(&runtime.tasks),
+                )),
                 "delegate_task" if !runtime.subagents.is_empty() => {
                     tools.register(DelegateTaskTool::new(
                         config.clone(),
@@ -284,6 +314,7 @@ impl Agent {
             hooks: Arc::clone(&runtime.hooks),
             recovery: Arc::clone(&runtime.recovery),
             memory: Arc::clone(&runtime.memory),
+            tasks: Arc::clone(&runtime.tasks),
             prompts: Arc::clone(&runtime.prompts),
         }
     }
@@ -424,6 +455,25 @@ impl Agent {
                 .await
                 .context("Failed to format recalled memory context")?
         };
+        let task_items = self
+            .tasks
+            .list_tasks(TaskFilter {
+                status: None,
+                owner: None,
+                text: None,
+                tags: Vec::new(),
+                limit: None,
+            })
+            .await
+            .context("Failed to list durable tasks")?
+            .into_iter()
+            .filter(|task| !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled))
+            .collect::<Vec<_>>();
+        let task_context = self
+            .tasks
+            .format_for_context(&task_items)
+            .await
+            .context("Failed to format durable task context")?;
         let static_prompt = if self.depth == 0 {
             self.prompts
                 .render_active()
@@ -439,6 +489,8 @@ impl Agent {
             system_prompt.push_str("\n\nRelevant durable memories (TOON):\n");
             system_prompt.push_str(&memory_context);
         }
+        system_prompt.push_str("\n\nActive durable tasks (TOON):\n");
+        system_prompt.push_str(&task_context);
         if !skill_context.is_empty() {
             system_prompt.push_str("\n\nRelevant skill instructions:\n");
             system_prompt.push_str(&skill_context);
@@ -981,6 +1033,7 @@ mod tests {
             },
             Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
             Arc::new(NoopMemoryBackend),
+            Arc::new(crate::tasks::NoopTaskBackend),
             Arc::new(
                 PromptManager::new(
                     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1089,6 +1142,7 @@ mod tests {
             CompactionConfig::default(),
             Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
             memory,
+            Arc::new(crate::tasks::NoopTaskBackend),
             Arc::new(
                 PromptManager::new(
                     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1109,6 +1163,85 @@ mod tests {
 
         drop(agent);
         tokio::fs::remove_dir_all(memory_config.storage_dir)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_injects_only_active_persistent_tasks_as_toon_context() {
+        use crate::tasks::{
+            NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskStatus, TaskSystemConfig,
+            TaskUpdateInput,
+        };
+
+        let task_config = TaskSystemConfig {
+            storage_dir: std::env::temp_dir().join(format!(
+                "agent-task-context-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            ..TaskSystemConfig::default()
+        };
+        let tasks = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
+        tasks
+            .create_task(TaskCreateInput {
+                subject: "Current durable work".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let completed = tasks
+            .create_task(TaskCreateInput {
+                subject: "Finished durable work".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tasks
+            .update_task(
+                &completed.id,
+                TaskUpdateInput {
+                    status: Some(TaskStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let agent = Agent::new_with_chat_client_and_compaction(
+            test_config(),
+            Arc::new(Mutex::new(TodoState::default())),
+            Arc::new(MockContextWindow {
+                context_window_tokens: 100,
+            }),
+            Arc::new(MockChatClient::default()),
+            CompactionConfig::default(),
+            Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+            Arc::new(NoopMemoryBackend),
+            tasks,
+            Arc::new(
+                PromptManager::new(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .unwrap()
+                        .join("config/prompts"),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut messages: Vec<ChatCompletionRequestMessage> =
+            serde_json::from_value(json!([{"role":"user","content":"Task context"}])).unwrap();
+        agent.inject_dynamic_context(&mut messages).await.unwrap();
+        let system_message = serde_json::to_string(&messages[0]).unwrap();
+        assert!(system_message.contains("Active durable tasks (TOON)"));
+        assert!(system_message.contains("Current durable work"));
+        assert!(!system_message.contains("Finished durable work"));
+        drop(agent);
+        tokio::fs::remove_dir_all(task_config.storage_dir)
             .await
             .unwrap();
     }

@@ -1,0 +1,28 @@
+// Durable task backend configuration.
+//
+// Built-in backend identifiers are "naive_task_system" and "noop".
+// Custom identifiers are registered in-process using TaskRegistry::register()
+// or register_task_backend(); a custom validator may check backend_options.
+// Unknown top-level fields and invalid values are rejected.
+(
+    // Registry key. Defaults to "naive_task_system" when this file is absent.
+    backend: "naive_task_system",
+
+    // Directory used by persistent backends. Relative paths resolve from this
+    // configuration file's directory. The default is ".local/tasks" relative
+    // to the current working directory when using validated fallback config.
+    storage_dir: "../.local/tasks",
+
+    // Default cap used by task_list and task context injection.
+    // Must be between 1 and i64::MAX. Default: 100.
+    list_limit: 100,
+
+    // Backend-specific string options. naive_task_system accepts only
+    // "file_name", a plain filename (default "tasks.ron"). noop accepts none.
+    // Registered custom backends may implement their own allowlist.
+    backend_options: {},
+)
+
+// Switch to an isolated no-op backend by setting backend to "noop".
+// To select a future custom backend, register it before agent initialization,
+// then set backend to that registration's identifier.

@@ -348,6 +348,13 @@ impl std::str::FromStr for HookEvent {
             "Recovery" => Ok(Self::Recovery),
             "SubagentStart" => Ok(Self::SubagentStart),
             "SubagentStop" => Ok(Self::SubagentStop),
+            "TaskCreated" => Ok(Self::TaskCreated),
+            "TaskBlocked" => Ok(Self::TaskBlocked),
+            "TaskUpdated" => Ok(Self::TaskUpdated),
+            "TaskStatusChanged" => Ok(Self::TaskStatusChanged),
+            "TaskCompleted" => Ok(Self::TaskCompleted),
+            "TaskUnblocked" => Ok(Self::TaskUnblocked),
+            "TaskDeleted" => Ok(Self::TaskDeleted),
             _ => Err(()),
         }
     }

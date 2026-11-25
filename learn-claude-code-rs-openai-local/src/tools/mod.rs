@@ -2,6 +2,7 @@ mod bash;
 mod file;
 mod memory;
 mod system_prompt;
+mod tasks;
 mod todo;
 
 use std::{
@@ -26,6 +27,7 @@ pub use bash::BashTool;
 pub use file::ReadFileTool;
 pub use memory::MemoryTool;
 pub use system_prompt::SelectSystemPromptTool;
+pub use tasks::TaskManagementTool;
 pub use todo::TodoTool;
 
 #[async_trait]

@@ -130,6 +130,11 @@ fn default_agent_tools() -> Vec<String> {
         "read_file",
         "todo_write",
         "memory",
+        "task_create",
+        "task_get",
+        "task_list",
+        "task_update",
+        "task_delete",
         "select_system_prompt",
     ]
     .into_iter()
@@ -254,6 +259,11 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
                 | "todo_write"
                 | "delegate_task"
                 | "memory"
+                | "task_create"
+                | "task_get"
+                | "task_list"
+                | "task_update"
+                | "task_delete"
                 | "select_system_prompt"
         ) {
             bail!("{owner} declares unknown tool '{tool}'");

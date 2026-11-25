@@ -268,7 +268,18 @@ fn validate_manifest(manifest: &SkillManifest, path: &Path) -> Result<()> {
         );
     }
 
-    let allowed_tools = ["bash", "read_file", "todo_write", "delegate_task", "memory"];
+    let allowed_tools = [
+        "bash",
+        "read_file",
+        "todo_write",
+        "delegate_task",
+        "memory",
+        "task_create",
+        "task_get",
+        "task_list",
+        "task_update",
+        "task_delete",
+    ];
     let mut seen_tools = BTreeSet::new();
     for tool in &manifest.required_tools {
         if !allowed_tools.contains(&tool.as_str()) {
