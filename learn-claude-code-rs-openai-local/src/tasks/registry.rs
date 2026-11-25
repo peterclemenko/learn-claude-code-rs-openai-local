@@ -9,7 +9,7 @@ use tracing::{error, info, instrument};
 
 use super::{
     BeadsRonTaskSystem, NaiveTaskSystem, NoopTaskBackend, TaskBackend, TaskResult,
-    TaskSystemConfig, beads_ron::validate_beads_options, observed_backend,
+    TaskSystemConfig, beads_ron::validate_beads_options, observed_backend_with_limit,
 };
 
 type BackendBuilder =
@@ -145,7 +145,7 @@ impl TaskRegistry {
         };
         record_registry_event(started_at, "ok");
         info!(task.backend = %backend.backend_name(), "Selected task backend");
-        Ok(observed_backend(backend))
+        Ok(observed_backend_with_limit(backend, config.list_limit))
     }
 }
 

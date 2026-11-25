@@ -268,6 +268,12 @@ impl Agent {
                 "task_list" => tools.register(crate::tools::TaskManagementTool::list(Arc::clone(
                     &runtime.tasks,
                 ))),
+                "check_tasks" => tools.register(crate::tools::TaskInspectionTool::check(
+                    Arc::clone(&runtime.tasks),
+                )),
+                "inspect_task" => tools.register(crate::tools::TaskInspectionTool::inspect(
+                    Arc::clone(&runtime.tasks),
+                )),
                 "task_update" => tools.register(crate::tools::TaskManagementTool::update(
                     Arc::clone(&runtime.tasks),
                 )),
@@ -462,6 +468,7 @@ impl Agent {
                 owner: None,
                 text: None,
                 tags: Vec::new(),
+                ready_only: false,
                 limit: None,
             })
             .await

@@ -262,6 +262,8 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
                 | "task_create"
                 | "task_get"
                 | "task_list"
+                | "check_tasks"
+                | "inspect_task"
                 | "task_update"
                 | "task_delete"
                 | "select_system_prompt"

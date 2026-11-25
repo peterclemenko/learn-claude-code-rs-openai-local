@@ -10,7 +10,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wildmatch::WildMatch;
 
-const READ_ONLY_TOOLS: &[&str] = &["read_file"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "task_get",
+    "task_list",
+    "check_tasks",
+    "inspect_task",
+];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 enum PermissionMode {

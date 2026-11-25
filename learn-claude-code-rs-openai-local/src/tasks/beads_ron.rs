@@ -458,6 +458,10 @@ impl TaskBackend for BeadsRonTaskSystem {
         "beads_ron"
     }
 
+    fn max_list_limit(&self) -> usize {
+        self.list_limit
+    }
+
     #[instrument(name = "task.beads.create", skip(self, input), fields(task.backend = "beads_ron", task.operation = "create", task.id = tracing::field::Empty, task.status = tracing::field::Empty, task.ready_count = tracing::field::Empty, task.duration_ms = tracing::field::Empty, task.outcome = tracing::field::Empty))]
     async fn create_task(&self, input: TaskCreateInput) -> TaskResult<TaskItem> {
         let started_at = Instant::now();
@@ -586,6 +590,12 @@ impl TaskBackend for BeadsRonTaskSystem {
                         .tags
                         .iter()
                         .all(|tag| bead.task.tags.iter().any(|label| label == tag))
+                })
+                .filter(|bead| {
+                    !filter.ready_only
+                        || ready
+                            .iter()
+                            .any(|ready_bead| ready_bead.task.id == bead.task.id)
                 })
                 .filter(|bead| {
                     !self.ready_only_default

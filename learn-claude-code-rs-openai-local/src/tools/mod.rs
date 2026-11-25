@@ -2,6 +2,7 @@ mod bash;
 mod file;
 mod memory;
 mod system_prompt;
+mod task_inspection;
 mod tasks;
 mod todo;
 
@@ -27,6 +28,7 @@ pub use bash::BashTool;
 pub use file::ReadFileTool;
 pub use memory::MemoryTool;
 pub use system_prompt::SelectSystemPromptTool;
+pub use task_inspection::TaskInspectionTool;
 pub use tasks::TaskManagementTool;
 pub use todo::TodoTool;
 
@@ -446,11 +448,15 @@ mod tests {
     use tracing::{Event, Subscriber, field::Visit, instrument::WithSubscriber};
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
-    use super::{BashTool, ReadFileTool, TodoTool, ToolExecutionMetrics, ToolRegistry, ToonTool};
+    use super::{
+        BashTool, ReadFileTool, TaskInspectionTool, TodoTool, ToolExecutionMetrics, ToolRegistry,
+        ToonTool,
+    };
     use crate::{
         error_recovery::{ErrorRecoveryConfig, ErrorRecoveryEngine},
         hooks::HookDispatcher,
         permission::PermissionManager,
+        tasks::NoopTaskBackend,
         types::TodoState,
     };
 
@@ -478,9 +484,11 @@ mod tests {
         registry.register(BashTool);
         registry.register(ReadFileTool);
         registry.register(TodoTool::new(Arc::new(Mutex::new(TodoState::default()))));
+        registry.register(TaskInspectionTool::check(Arc::new(NoopTaskBackend)));
+        registry.register(TaskInspectionTool::inspect(Arc::new(NoopTaskBackend)));
         let tools = registry.openai_tools();
 
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         assert!(matches!(tools[0], ChatCompletionTools::Function(_)));
         let ChatCompletionTools::Function(function_tool) = &tools[0] else {
             panic!("Expected a function tool at index 0");
@@ -494,6 +502,26 @@ mod tests {
                 .unwrap()
                 .contains("bash[1]{command}:")
         );
+        for (name, signature) in [
+            (
+                "check_tasks",
+                "check_tasks[1]{status,ready_only,owner,tag,label,query,limit}:",
+            ),
+            ("inspect_task", "inspect_task[1]{id}:"),
+        ] {
+            assert!(tools.iter().any(|tool| {
+                let ChatCompletionTools::Function(tool) = tool else {
+                    return false;
+                };
+                tool.function.name == name
+                    && tool.function.parameters.is_none()
+                    && tool
+                        .function
+                        .description
+                        .as_deref()
+                        .is_some_and(|description| description.contains(signature))
+            }));
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,6 @@
+ToolPermissionConfig(
+    tool_name: "check_tasks",
+    default_behavior: Allow,
+    safety_checks_enabled: false,
+    rules: [],
+)

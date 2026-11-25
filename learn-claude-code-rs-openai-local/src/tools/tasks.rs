@@ -303,6 +303,7 @@ impl super::ToonTool for TaskManagementTool {
                             owner: request.owner.into_value(),
                             text: request.text,
                             tags: request.tags.unwrap_or_default(),
+                            ready_only: false,
                             limit: request.limit,
                         })
                         .await?;

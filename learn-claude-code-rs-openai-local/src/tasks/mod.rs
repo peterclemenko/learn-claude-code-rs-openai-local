@@ -106,6 +106,8 @@ pub struct TaskFilter {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    pub ready_only: bool,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -162,6 +164,9 @@ pub struct TaskUpdateInput {
 #[async_trait]
 pub trait TaskBackend: Send + Sync {
     fn backend_name(&self) -> &str;
+    fn max_list_limit(&self) -> usize {
+        100
+    }
     async fn create_task(&self, input: TaskCreateInput) -> TaskResult<TaskItem>;
     async fn get_task(&self, id: &str) -> TaskResult<Option<TaskItem>>;
     async fn update_task(&self, id: &str, update: TaskUpdateInput) -> TaskResult<TaskItem>;
@@ -213,8 +218,17 @@ pub fn format_tasks_as_toon(tasks: &[TaskItem]) -> String {
     format!("{header}\n{rows}")
 }
 
+#[cfg(test)]
 pub(crate) fn observed_backend(inner: Arc<dyn TaskBackend>) -> Arc<dyn TaskBackend> {
-    Arc::new(ObservedTaskBackend { inner })
+    let list_limit = inner.max_list_limit();
+    observed_backend_with_limit(inner, list_limit)
+}
+
+pub(crate) fn observed_backend_with_limit(
+    inner: Arc<dyn TaskBackend>,
+    list_limit: usize,
+) -> Arc<dyn TaskBackend> {
+    Arc::new(ObservedTaskBackend { inner, list_limit })
 }
 
 pub(crate) fn hooked_backend(
@@ -226,6 +240,7 @@ pub(crate) fn hooked_backend(
 
 struct ObservedTaskBackend {
     inner: Arc<dyn TaskBackend>,
+    list_limit: usize,
 }
 
 struct HookedTaskBackend {
@@ -395,6 +410,10 @@ impl HookedTaskBackend {
 impl TaskBackend for HookedTaskBackend {
     fn backend_name(&self) -> &str {
         self.inner.backend_name()
+    }
+
+    fn max_list_limit(&self) -> usize {
+        self.inner.max_list_limit()
     }
 
     async fn create_task(&self, input: TaskCreateInput) -> TaskResult<TaskItem> {
@@ -633,6 +652,10 @@ impl TaskBackend for ObservedTaskBackend {
         self.inner.backend_name()
     }
 
+    fn max_list_limit(&self) -> usize {
+        self.list_limit
+    }
+
     #[instrument(name = "task.create", skip(self, input), fields(task.backend = %self.backend_name(), task.operation = "create", task.id = tracing::field::Empty, task.status = tracing::field::Empty, task.count = tracing::field::Empty, task.duration_ms = tracing::field::Empty, task.outcome = tracing::field::Empty))]
     async fn create_task(&self, input: TaskCreateInput) -> TaskResult<TaskItem> {
         let started_at = Instant::now();
@@ -686,8 +709,9 @@ impl TaskBackend for ObservedTaskBackend {
     }
 
     #[instrument(name = "task.list", skip(self, filter), fields(task.backend = %self.backend_name(), task.operation = "list", task.id = tracing::field::Empty, task.status = tracing::field::Empty, task.count = tracing::field::Empty, task.duration_ms = tracing::field::Empty, task.outcome = tracing::field::Empty))]
-    async fn list_tasks(&self, filter: TaskFilter) -> TaskResult<Vec<TaskItem>> {
+    async fn list_tasks(&self, mut filter: TaskFilter) -> TaskResult<Vec<TaskItem>> {
         let started_at = Instant::now();
+        filter.limit = Some(filter.limit.unwrap_or(self.list_limit).min(self.list_limit));
         let result = self.inner.list_tasks(filter).await;
         match &result {
             Ok(tasks) => record_operation(started_at, tasks.len(), None, None, None),

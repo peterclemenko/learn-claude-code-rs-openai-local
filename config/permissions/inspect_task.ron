@@ -1,0 +1,6 @@
+ToolPermissionConfig(
+    tool_name: "inspect_task",
+    default_behavior: Allow,
+    safety_checks_enabled: false,
+    rules: [],
+)

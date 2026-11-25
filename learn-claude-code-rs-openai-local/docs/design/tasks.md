@@ -118,8 +118,38 @@ fields and `-` leaves them unchanged.
 On each agent turn, active (non-completed, non-cancelled) durable tasks are
 loaded up to the configured list limit and injected into the system context as
 TOON. The task tools use the same `PermissionManager` and `HookDispatcher` as
-the existing tool registry; the checked-in task permission policies default to
-asking before every operation.
+the existing tool registry. Mutating task operations default to Ask, while
+read-only list/get and inspection operations default to Allow.
+
+### Read-only inspection tools
+
+The agent also registers `check_tasks` and `inspect_task` against the same
+configured `Arc<dyn TaskBackend>`:
+
+- `check_tasks` accepts one JSON object or a TOON row such as
+  `check_tasks[1]{status,ready_only,owner,tag,label,query,limit}:`. Status
+  aliases include `open`/`pending`, `closed`/`completed`, and
+  `deferred`/`cancelled`; `all` leaves status unfiltered. `ready_only` selects
+  pending tasks with no unresolved blockers. `tag` and `label` are equivalent
+  exact-match filters, and `query` searches subject and description text.
+- Its output is a TOON `tasks[N]{id,status,priority,subject,blocker_count,owner,tags}:`
+  table preceded by a count/limit summary. Empty results include an explicit
+  no-match message. Requested limits are capped at the configured task list
+  maximum, including for custom backends.
+- `inspect_task` accepts JSON or `inspect_task[1]{id}:` and returns a one-row
+  `task_detail` TOON table with the complete description, status, priority,
+  issue type, owner, tags, dependency IDs, notes/comments, metadata, and
+  timestamps. A missing ID is reported as a tool error rather than an empty
+  or success-shaped result.
+
+Both tools use the usual `ToolRegistry` path, including `PreToolUse` /
+`PostToolUse` hooks and permission checks. They are classified as read-only
+for Plan/strict mode and default to Allow in checked-in permissions; an
+explicit permission override can still deny or prompt. Results are formatted
+by the shared tools rather than a backend formatter, so their TOON schema is
+consistent for `naive_task_system`, `beads_ron`, `noop`, and registered custom
+backends. The `ready_only` filter is enforced by built-in backends and checked
+again at the tool boundary for custom implementations.
 
 ## Lifecycle hooks
 

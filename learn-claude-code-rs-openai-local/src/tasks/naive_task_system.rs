@@ -91,6 +91,10 @@ impl TaskBackend for NaiveTaskSystem {
         "naive_task_system"
     }
 
+    fn max_list_limit(&self) -> usize {
+        self.config.list_limit
+    }
+
     #[instrument(name = "task.naive.create", skip(self, input), fields(task.subject_bytes = input.subject.len()))]
     async fn create_task(&self, input: TaskCreateInput) -> TaskResult<TaskItem> {
         validate_text(&input.subject, "subject")?;
@@ -305,6 +309,10 @@ impl TaskBackend for NaiveTaskSystem {
                 })
             })
             .filter(|task| filter.tags.iter().all(|tag| task.tags.contains(tag)))
+            .filter(|task| {
+                !filter.ready_only
+                    || (task.status == TaskStatus::Pending && task.blocked_by.is_empty())
+            })
             .cloned()
             .collect::<Vec<_>>();
         tasks.sort_by(|left, right| match right.updated_at.cmp(&left.updated_at) {
