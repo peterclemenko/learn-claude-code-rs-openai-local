@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use tracing::{error, info, instrument};
 
 use super::{
-    NaiveTaskSystem, NoopTaskBackend, TaskBackend, TaskResult, TaskSystemConfig, observed_backend,
+    BeadsRonTaskSystem, NaiveTaskSystem, NoopTaskBackend, TaskBackend, TaskResult,
+    TaskSystemConfig, beads_ron::validate_beads_options, observed_backend,
 };
 
 type BackendBuilder =
@@ -47,6 +48,13 @@ impl TaskRegistry {
             BackendRegistration {
                 builder: Arc::new(|_| Ok(Arc::new(NoopTaskBackend))),
                 validate: Arc::new(|config| validate_backend_options(config, &[])),
+            },
+        );
+        registry.builders.insert(
+            "beads_ron".to_owned(),
+            BackendRegistration {
+                builder: Arc::new(|config| Ok(Arc::new(BeadsRonTaskSystem::open(config)?))),
+                validate: Arc::new(validate_beads_options),
             },
         );
         registry
@@ -257,6 +265,7 @@ mod tests {
         config.backend = "custom_missing".to_owned();
         let error = registry.build(&config).err().unwrap().to_string();
         assert!(error.contains("naive_task_system"));
+        assert!(error.contains("beads_ron"));
         assert!(error.contains("noop"));
 
         config.backend = "noop".to_owned();

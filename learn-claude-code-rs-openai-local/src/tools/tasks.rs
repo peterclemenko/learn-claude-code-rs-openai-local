@@ -267,6 +267,7 @@ impl super::ToonTool for TaskManagementTool {
                     let task = self
                         .backend
                         .create_task(TaskCreateInput {
+                            id: request.id,
                             subject,
                             description: request.description.unwrap_or_default(),
                             status: request.status,

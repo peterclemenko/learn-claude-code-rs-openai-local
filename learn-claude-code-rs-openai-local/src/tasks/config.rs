@@ -163,7 +163,11 @@ impl Default for TaskSystemConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, time::SystemTime};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::SystemTime,
+    };
 
     use super::TaskSystemConfig;
 
@@ -226,5 +230,32 @@ mod tests {
         let mut config = TaskSystemConfig::default();
         config.list_limit = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn checked_in_tasks_config_parses_and_switches_registered_backends() {
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("config/tasks.ron");
+        let checked_in = TaskSystemConfig::load(config_path).unwrap();
+        let registry = crate::tasks::TaskRegistry::new();
+        let backends = registry.available_backends();
+        assert!(backends.contains(&checked_in.backend));
+        checked_in.validate().unwrap();
+
+        for backend_name in backends {
+            let storage_dir = temp_dir().join(&backend_name);
+            let mut config = checked_in.clone();
+            config.backend = backend_name.clone();
+            config.storage_dir = storage_dir.clone();
+            config.backend_options.clear();
+            let backend = registry.build(&config).unwrap();
+            assert_eq!(backend.backend_name(), backend_name);
+            drop(backend);
+            if storage_dir.exists() {
+                fs::remove_dir_all(storage_dir).unwrap();
+            }
+        }
     }
 }

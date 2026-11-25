@@ -1,3 +1,4 @@
+mod beads_ron;
 mod naive_task_system;
 
 pub mod config;
@@ -15,6 +16,9 @@ use crate::{
     types::toon_table,
 };
 
+pub use beads_ron::{
+    BeadEdge, BeadEdgeType, BeadGraphStore, BeadRecord, BeadStatus, BeadsRonTaskSystem,
+};
 pub use config::TaskSystemConfig;
 pub use naive_task_system::{NaiveTaskSystem, NoopTaskBackend};
 pub use registry::{
@@ -115,6 +119,9 @@ pub struct TaskQuery {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskCreateInput {
+    /// Optional caller-specified ID; persistent backends generate one if omitted.
+    #[serde(default)]
+    pub id: Option<String>,
     pub subject: String,
     #[serde(default)]
     pub description: String,

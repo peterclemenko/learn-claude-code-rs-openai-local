@@ -35,6 +35,7 @@ validators. The built-in identifiers are:
 | Backend | Behavior |
 | --- | --- |
 | `naive_task_system` | Durable RON file store |
+| `beads_ron` | RON-backed Beads-style issue graph with short IDs and a ready frontier |
 | `noop` | Isolated backend; lists and reads no tasks and does not persist writes |
 
 Add a custom backend by implementing `TaskBackend`, then register it before
@@ -42,6 +43,44 @@ agent initialization with `register_task_backend` or
 `register_task_backend_with_validator`. A validator can strictly check
 backend-specific `backend_options`. The configuration selects only a registered
 identifier, so switching implementations does not alter agent or tool code.
+
+### Beads RON backend
+
+`BeadsRonTaskSystem` is an in-process `TaskBackend`; it does not invoke a CLI,
+MCP server, or native database. It writes one deterministic, pretty-printed
+`BeadGraphStore` to `storage_dir/store_file` using a temporary file and atomic
+rename. BTree-backed records and edges keep RON output stable. Generated IDs
+use the configured prefix plus a short hash; a caller may supply an ID through
+`TaskCreateInput.id` or the task-create tool's `id` field.
+
+Each bead carries its shared task fields plus a Beads status, issue type,
+notes, and comments. Labels map to task tags, and priority is P0 through P4
+(numeric or named metadata such as `critical`, `high`, `medium`, `low`, and
+`trivial`); P0 sorts first. The default issue type is `task`; `bug`, `feature`,
+`epic`, and `chore` are also accepted.
+
+Blocking edges point from prerequisite to dependent. Parent-child edges
+preserve hierarchy, and related edges are non-blocking associations. Directed
+blocking and parent-child edges reject cycles. A blocker becomes resolved when
+closed/completed; deferred/cancelled beads do not resolve dependencies.
+Completing a blocker recalculates dependent statuses and automatically returns
+dependency-blocked work to open when `auto_unblock` is true. The ready frontier
+contains open work with no unresolved blocking edge, ordered by priority,
+creation time, then ID. Context formatting emits TOON summary counts, a ready
+table, and the task table. `ready_only_default` optionally makes an unfiltered
+`task_list` return only the frontier.
+
+Switch backends by changing only `backend` and backend-specific options in
+`config/tasks.ron`:
+
+1. Keep `storage_dir` pointing at the desired persistent task directory.
+2. Set `backend: "beads_ron"` and optionally set `store_file`, `id_prefix`,
+   `auto_unblock`, or `ready_only_default` in `backend_options`.
+3. Restart the agent; the configured registry constructs Beads directly and
+   the existing task tools and lifecycle hooks remain in place.
+4. To switch back, set `backend: "naive_task_system"` and use its `file_name`
+   option. The two formats are independent RON stores; switching backends does
+   not migrate or overwrite the other backend's data.
 
 ## `config/tasks.ron`
 
@@ -59,10 +98,11 @@ The file is parsed with RON and rejects unknown top-level fields. Its schema is:
 `storage_dir` is resolved relative to the parent directory of the RON file.
 When the file is absent, validated defaults select `naive_task_system`, use
 `.local/tasks` relative to the current working directory, and cap task lists at
-100 entries. `naive_task_system` accepts `backend_options.file_name`, which
-must be a plain filename and defaults to `tasks.ron`; `noop` accepts no backend
-options. Custom backends define their own accepted option keys in their
-registry validator.
+100 entries. `naive_task_system` accepts `backend_options.file_name`, which must be a plain
+filename and defaults to `tasks.ron`. `beads_ron` accepts `store_file`
+(`beads.ron`), `id_prefix` (`bd`), `auto_unblock` (`true`), and
+`ready_only_default` (`false`). `noop` accepts no backend options. Custom
+backends define their own accepted option keys in their registry validator.
 
 ## Tools and context
 
@@ -116,3 +156,6 @@ Lifecycle notifications also create `task.hook.dispatch` spans with
 decisions and reasons are recorded as structured tracing fields. Failures are
 returned to callers and recorded through tracing error events and the `Error`
 hook; the backend does not replace failed writes with success-shaped results.
+Beads backend spans additionally record `task.ready_count`; state changes,
+dependency unblocks, and RON storage errors carry `task.backend = "beads_ron"`
+and the operation outcome through the same traced backend and hook wrappers.

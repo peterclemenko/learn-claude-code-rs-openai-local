@@ -1,6 +1,9 @@
 // Durable task backend configuration.
 //
-// Built-in backend identifiers are "naive_task_system" and "noop".
+// Built-in backend identifiers:
+// - "naive_task_system": durable task snapshots in RON.
+// - "beads_ron": Beads-style issue DAG, RON graph store, ready frontier.
+// - "noop": isolated, non-persistent task backend.
 // Custom identifiers are registered in-process using TaskRegistry::register()
 // or register_task_backend(); a custom validator may check backend_options.
 // Unknown top-level fields and invalid values are rejected.
@@ -17,12 +20,24 @@
     // Must be between 1 and i64::MAX. Default: 100.
     list_limit: 100,
 
-    // Backend-specific string options. naive_task_system accepts only
-    // "file_name", a plain filename (default "tasks.ron"). noop accepts none.
-    // Registered custom backends may implement their own allowlist.
+    // Backend-specific string options.
+    // naive_task_system accepts only "file_name" (plain filename, default
+    // "tasks.ron"); noop accepts no options.
+    // beads_ron accepts "store_file" (default "beads.ron"), "id_prefix"
+    // (default "bd"), "auto_unblock" ("true" by default), and
+    // "ready_only_default" ("false" by default).
+    // Registered custom backends may implement their own strict allowlist.
     backend_options: {},
 )
 
 // Switch to an isolated no-op backend by setting backend to "noop".
+// Example Beads selection (replace the active backend and backend_options):
+// backend: "beads_ron",
+// backend_options: {
+//     "store_file": "beads.ron",
+//     "id_prefix": "bd",
+//     "auto_unblock": "true",
+//     "ready_only_default": "false",
+// },
 // To select a future custom backend, register it before agent initialization,
 // then set backend to that registration's identifier.

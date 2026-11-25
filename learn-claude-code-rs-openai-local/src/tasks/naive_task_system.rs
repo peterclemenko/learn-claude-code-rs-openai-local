@@ -101,10 +101,15 @@ impl TaskBackend for NaiveTaskSystem {
             bail!("New tasks must start with Pending status");
         }
         let mut records = self.records.lock().await;
-        validate_dependencies(&records, "", &input.blocked_by)?;
+        let id = input.id.unwrap_or_else(new_task_id);
+        validate_text(&id, "id")?;
+        if records.iter().any(|task| task.id == id) {
+            bail!("Task identifier '{id}' already exists");
+        }
+        validate_dependencies(&records, &id, &input.blocked_by)?;
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let task = TaskRecord {
-            id: new_task_id(),
+            id,
             subject: input.subject.trim().to_owned(),
             description: input.description,
             status: TaskStatus::Pending,
