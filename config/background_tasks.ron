@@ -1,0 +1,15 @@
+// Bounded asynchronous shell jobs managed by the agent runtime.
+(
+    // Master switch. When false, background_run is not advertised and Rust spawns are rejected.
+    enabled: true,
+    // Maximum number of running jobs, including jobs reserved during process startup.
+    max_concurrent_jobs: 4,
+    // Per-job wall-clock limit; timed-out processes and their process group are terminated.
+    default_timeout_secs: 300,
+    // Aggregate retained stdout and stderr per job. Pipes continue draining after this cap.
+    max_output_bytes: 65536,
+    // Maximum retained running and terminal job records; oldest terminal jobs are evicted first.
+    max_retained_jobs: 100,
+    // Inject each terminal job notification into the next agent turn's TOON system context.
+    inject_completions_into_context: true,
+)

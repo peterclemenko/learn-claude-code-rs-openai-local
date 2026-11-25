@@ -19,11 +19,14 @@ mod tests {
         max_output_bytes: usize,
     ) -> Arc<BackgroundManager> {
         Arc::new(
-            BackgroundManager::new(
+            BackgroundManager::with_hooks(
                 BackgroundConfig {
+                    enabled: true,
                     max_concurrent_jobs,
                     default_timeout_secs,
                     max_output_bytes,
+                    max_retained_jobs: 100,
+                    inject_completions_into_context: true,
                 },
                 Arc::new(HookDispatcher::disabled()),
             )
@@ -34,7 +37,7 @@ mod tests {
     async fn wait_until_terminal(manager: &BackgroundManager, id: &str) -> BackgroundJob {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(job) = manager.get(id).unwrap()
+                if let Some(job) = manager.check_background(id).unwrap()
                     && job.status.is_terminal()
                 {
                     return job;
@@ -51,7 +54,7 @@ mod tests {
         let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("config/background.ron");
+            .join("config/background_tasks.ron");
         let config = BackgroundConfig::load_or_default(config_path).unwrap();
         assert_eq!(config, BackgroundConfig::default());
 
@@ -59,31 +62,87 @@ mod tests {
             max_concurrent_jobs: 0,
             ..BackgroundConfig::default()
         };
-        assert!(BackgroundManager::new(invalid, Arc::new(HookDispatcher::disabled())).is_err());
+        assert!(
+            BackgroundManager::with_hooks(invalid, Arc::new(HookDispatcher::disabled())).is_err()
+        );
+        let invalid_retention = BackgroundConfig {
+            max_retained_jobs: 0,
+            ..BackgroundConfig::default()
+        };
+        assert!(
+            BackgroundManager::with_hooks(invalid_retention, Arc::new(HookDispatcher::disabled()))
+                .is_err()
+        );
+        let partial: BackgroundConfig = ron::from_str("(enabled: false,)").unwrap();
+        assert_eq!(
+            partial,
+            BackgroundConfig {
+                enabled: false,
+                ..BackgroundConfig::default()
+            }
+        );
     }
 
     #[tokio::test]
     async fn completed_jobs_are_inspectable_and_notifications_drain_once() {
         let manager = test_manager(2, 10, 1024);
-        let job = manager.spawn("printf 'background-ready'").await.unwrap();
+        let job = manager
+            .spawn_background("printf 'background-ready'")
+            .await
+            .unwrap();
         let finished = wait_until_terminal(&manager, &job.id).await;
 
         assert_eq!(finished.status, BackgroundJobStatus::Completed);
         assert_eq!(finished.exit_code, Some(0));
         assert_eq!(finished.stdout, "background-ready");
-        assert_eq!(manager.get(&job.id).unwrap().unwrap().id, job.id);
+        assert_eq!(
+            manager.check_background(&job.id).unwrap().unwrap().id,
+            job.id
+        );
+        assert_eq!(manager.list_background().unwrap().len(), 1);
 
-        let notifications = manager.drain_completed().unwrap();
+        let notifications = manager.drain_notifications().unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].id, job.id);
-        assert!(manager.drain_completed().unwrap().is_empty());
+        assert!(manager.drain_notifications().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retained_jobs_are_bounded_and_disabled_managers_reject_spawns() {
+        let manager = Arc::new(
+            BackgroundManager::with_hooks(
+                BackgroundConfig {
+                    max_retained_jobs: 2,
+                    ..BackgroundConfig::default()
+                },
+                Arc::new(HookDispatcher::disabled()),
+            )
+            .unwrap(),
+        );
+        let first = manager.spawn_background("exit 0").await.unwrap();
+        wait_until_terminal(&manager, &first.id).await;
+        let second = manager.spawn_background("exit 0").await.unwrap();
+        wait_until_terminal(&manager, &second.id).await;
+        let third = manager.spawn_background("exit 0").await.unwrap();
+        wait_until_terminal(&manager, &third.id).await;
+
+        assert!(manager.check_background(&first.id).unwrap().is_none());
+        assert_eq!(manager.list_background().unwrap().len(), 2);
+        assert_eq!(manager.drain_notifications().unwrap().len(), 2);
+
+        let disabled = BackgroundManager::new(BackgroundConfig {
+            enabled: false,
+            ..BackgroundConfig::default()
+        })
+        .unwrap();
+        assert!(disabled.spawn_background("exit 0").await.is_err());
     }
 
     #[tokio::test]
     async fn concurrent_job_limit_and_cancellation_are_enforced() {
         let manager = test_manager(1, 10, 1024);
-        let job = manager.spawn("sleep 30").await.unwrap();
-        let overflow = manager.spawn("printf 'must-not-start'");
+        let job = manager.spawn_background("sleep 30").await.unwrap();
+        let overflow = manager.spawn_background("printf 'must-not-start'");
         assert!(overflow.await.is_err());
 
         assert!(manager.cancel_background(&job.id).await.unwrap());
@@ -95,7 +154,7 @@ mod tests {
     #[tokio::test]
     async fn timed_out_jobs_are_terminated_and_reported() {
         let manager = test_manager(1, 1, 1024);
-        let job = manager.spawn("sleep 30").await.unwrap();
+        let job = manager.spawn_background("sleep 30").await.unwrap();
         let finished = wait_until_terminal(&manager, &job.id).await;
 
         assert_eq!(finished.status, BackgroundJobStatus::TimedOut);
@@ -107,7 +166,7 @@ mod tests {
     async fn output_capture_is_bounded_without_blocking_child_pipes() {
         let manager = test_manager(1, 10, 16);
         let job = manager
-            .spawn("printf 'abcdefghijklmnopqrstuvwxyz'")
+            .spawn_background("printf 'abcdefghijklmnopqrstuvwxyz'")
             .await
             .unwrap();
         let finished = wait_until_terminal(&manager, &job.id).await;
@@ -132,7 +191,7 @@ mod tests {
             "sleep 30 & child=$!; printf '%s' \"$child\" > '{}'; wait \"$child\"",
             pid_file.display()
         );
-        let job = manager.spawn(&command).await.unwrap();
+        let job = manager.spawn_background(&command).await.unwrap();
 
         let pid = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -204,24 +263,27 @@ mod tests {
     async fn lifecycle_and_error_events_are_dispatched_for_each_terminal_outcome() {
         let (hooks, captured) = capture_hooks();
         let manager = Arc::new(
-            BackgroundManager::new(
+            BackgroundManager::with_hooks(
                 BackgroundConfig {
+                    enabled: true,
                     max_concurrent_jobs: 4,
                     default_timeout_secs: 1,
                     max_output_bytes: 1024,
+                    max_retained_jobs: 100,
+                    inject_completions_into_context: true,
                 },
                 hooks,
             )
             .unwrap(),
         );
 
-        let completed = manager.spawn("exit 0").await.unwrap();
+        let completed = manager.spawn_background("exit 0").await.unwrap();
         wait_until_terminal(&manager, &completed.id).await;
-        let failed = manager.spawn("exit 7").await.unwrap();
+        let failed = manager.spawn_background("exit 7").await.unwrap();
         wait_until_terminal(&manager, &failed.id).await;
-        let timed_out = manager.spawn("sleep 30").await.unwrap();
+        let timed_out = manager.spawn_background("sleep 30").await.unwrap();
         wait_until_terminal(&manager, &timed_out.id).await;
-        let cancelled = manager.spawn("sleep 30").await.unwrap();
+        let cancelled = manager.spawn_background("sleep 30").await.unwrap();
         manager.cancel_background(&cancelled.id).await.unwrap();
         wait_until_terminal(&manager, &cancelled.id).await;
 
@@ -257,7 +319,7 @@ mod tests {
         async {
             let parent = tracing::info_span!("tool.background.run", tool.name = "background_run");
             let job = manager
-                .spawn("printf 'otel'")
+                .spawn_background("printf 'otel'")
                 .instrument(parent.clone())
                 .await
                 .unwrap();
@@ -369,36 +431,101 @@ use crate::{
     types::toon_table,
 };
 
+/// Validated bounds and feature switches for background shell jobs.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BackgroundConfig {
-    pub(crate) max_concurrent_jobs: usize,
-    pub(crate) default_timeout_secs: u64,
-    pub(crate) max_output_bytes: usize,
+#[serde(default, deny_unknown_fields)]
+pub struct BackgroundConfig {
+    /// Enables background command execution.
+    pub enabled: bool,
+    /// Maximum number of running jobs, including startup reservations.
+    pub max_concurrent_jobs: usize,
+    /// Per-job execution timeout in seconds.
+    pub default_timeout_secs: u64,
+    /// Maximum combined stdout and stderr bytes retained for a job.
+    pub max_output_bytes: usize,
+    /// Maximum number of active and terminal job records retained.
+    pub max_retained_jobs: usize,
+    /// Whether terminal job notifications are added to each agent turn's context.
+    pub inject_completions_into_context: bool,
 }
 
 impl BackgroundConfig {
-    pub(crate) fn load_or_default(path: impl AsRef<Path>) -> Result<Self> {
+    /// Loads strict RON configuration, or returns validated defaults if the file is absent.
+    #[instrument(
+        name = "background.config.load",
+        skip(path),
+        fields(
+            bg.backend = "tokio_process",
+            bg.operation = "config_load",
+            bg.outcome = tracing::field::Empty
+        )
+    )]
+    pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                info!(config_path = %path.display(), "Background task config missing; using defaults");
-                return Ok(Self::default());
+                let config = Self::default();
+                config.validate()?;
+                tracing::Span::current().record("bg.outcome", "defaults");
+                info!(
+                    bg.backend = "tokio_process",
+                    bg.operation = "config_load",
+                    config_path = %path.display(),
+                    bg.outcome = "defaults",
+                    "Background task config missing; using validated defaults"
+                );
+                return Ok(config);
             }
             Err(error) => {
+                tracing::Span::current().record("bg.outcome", "error");
+                error!(
+                    config_path = %path.display(),
+                    error = %error,
+                    "Failed to read background task configuration"
+                );
                 return Err(error).with_context(|| {
                     format!("Failed to read background config {}", path.display())
                 });
             }
         };
-        let config: Self = ron::from_str(&contents)
-            .with_context(|| format!("Failed to parse background config {}", path.display()))?;
-        config.validate()?;
+        let config: Self = match ron::from_str(&contents) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::Span::current().record("bg.outcome", "error");
+                tracing::error!(
+                    config_path = %path.display(),
+                    error = %error,
+                    "Failed to parse background task configuration"
+                );
+                return Err(error).with_context(|| {
+                    format!("Failed to parse background config {}", path.display())
+                });
+            }
+        };
+        if let Err(error) = config.validate() {
+            tracing::Span::current().record("bg.outcome", "invalid");
+            tracing::error!(
+                config_path = %path.display(),
+                error = %error,
+                "Background task configuration validation failed"
+            );
+            return Err(error)
+                .with_context(|| format!("Invalid background config {}", path.display()));
+        }
+        tracing::Span::current().record("bg.outcome", "loaded");
+        info!(
+            bg.backend = "tokio_process",
+            bg.operation = "config_load",
+            config_path = %path.display(),
+            bg.outcome = "loaded",
+            "Background task configuration loaded"
+        );
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Validates configured bounds before the manager starts.
+    pub fn validate(&self) -> Result<()> {
         if !(1..=64).contains(&self.max_concurrent_jobs) {
             bail!("max_concurrent_jobs must be between 1 and 64");
         }
@@ -408,6 +535,9 @@ impl BackgroundConfig {
         if !(1..=10_485_760).contains(&self.max_output_bytes) {
             bail!("max_output_bytes must be between 1 and 10485760");
         }
+        if !(1..=10_000).contains(&self.max_retained_jobs) {
+            bail!("max_retained_jobs must be between 1 and 10000");
+        }
         Ok(())
     }
 }
@@ -415,24 +545,34 @@ impl BackgroundConfig {
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             max_concurrent_jobs: 4,
             default_timeout_secs: 300,
             max_output_bytes: 65_536,
+            max_retained_jobs: 100,
+            inject_completions_into_context: true,
         }
     }
 }
 
+/// Terminal and active states of a background shell job.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) enum BackgroundJobStatus {
+pub enum BackgroundJobStatus {
+    /// The process has started and has not reached a terminal state.
     Running,
+    /// The command exited successfully.
     Completed,
+    /// The command failed or output capture failed.
     Failed,
+    /// The configured execution timeout elapsed.
     TimedOut,
+    /// A caller or manager shutdown requested cancellation.
     Cancelled,
 }
 
 impl BackgroundJobStatus {
-    pub(crate) fn as_str(self) -> &'static str {
+    /// Returns the stable lowercase status used in TOON output and telemetry.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::Completed => "completed",
@@ -442,22 +582,33 @@ impl BackgroundJobStatus {
         }
     }
 
-    pub(crate) fn is_terminal(self) -> bool {
+    /// Returns whether the status is terminal.
+    pub fn is_terminal(self) -> bool {
         self != Self::Running
     }
 }
 
+/// A retained background process result and its bounded output.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct BackgroundJob {
-    pub(crate) id: String,
-    pub(crate) command: String,
-    pub(crate) status: BackgroundJobStatus,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) duration_ms: u64,
-    pub(crate) timed_out: bool,
-    pub(crate) output_truncated: bool,
+pub struct BackgroundJob {
+    /// Unique manager-generated background job identifier.
+    pub id: String,
+    /// Shell command submitted to the manager.
+    pub command: String,
+    /// Current or terminal job state.
+    pub status: BackgroundJobStatus,
+    /// Process exit code, if one was reported by the operating system.
+    pub exit_code: Option<i32>,
+    /// Retained standard output.
+    pub stdout: String,
+    /// Retained standard error.
+    pub stderr: String,
+    /// Elapsed process time in milliseconds.
+    pub duration_ms: u64,
+    /// Whether termination was caused by the configured timeout.
+    pub timed_out: bool,
+    /// Whether output exceeded the configured retention limit.
+    pub output_truncated: bool,
 }
 
 struct JobEntry {
@@ -468,7 +619,9 @@ struct JobEntry {
 #[derive(Default)]
 struct ManagerState {
     active_jobs: usize,
+    reserved_jobs: usize,
     jobs: BTreeMap<String, JobEntry>,
+    job_order: VecDeque<String>,
     completed_notifications: VecDeque<String>,
 }
 
@@ -497,13 +650,39 @@ impl Drop for BackgroundInner {
     }
 }
 
-pub(crate) struct BackgroundManager {
+/// Thread-safe manager for bounded asynchronous shell jobs.
+pub struct BackgroundManager {
     inner: Arc<BackgroundInner>,
 }
 
 impl BackgroundManager {
-    pub(crate) fn new(config: BackgroundConfig, hooks: Arc<HookDispatcher>) -> Result<Self> {
-        config.validate()?;
+    /// Creates a manager with validated settings and no configured hooks.
+    pub fn new(config: BackgroundConfig) -> Result<Self> {
+        Self::with_hooks(config, Arc::new(HookDispatcher::disabled()))
+    }
+
+    #[instrument(
+        name = "background.manager.initialize",
+        skip(config, hooks),
+        fields(
+            bg.backend = "tokio_process",
+            bg.operation = "initialize",
+            bg.outcome = tracing::field::Empty
+        )
+    )]
+    pub(crate) fn with_hooks(config: BackgroundConfig, hooks: Arc<HookDispatcher>) -> Result<Self> {
+        if let Err(error) = config.validate() {
+            tracing::Span::current().record("bg.outcome", "invalid");
+            tracing::error!(error = %error, "Background manager configuration is invalid");
+            return Err(error);
+        }
+        tracing::Span::current().record("bg.outcome", "success");
+        info!(
+            bg.backend = "tokio_process",
+            bg.operation = "initialize",
+            bg.outcome = "success",
+            "Background manager initialized"
+        );
         Ok(Self {
             inner: Arc::new(BackgroundInner {
                 config,
@@ -515,6 +694,17 @@ impl BackgroundManager {
         })
     }
 
+    /// Returns whether command execution is enabled by configuration.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.config.enabled
+    }
+
+    /// Returns whether terminal notifications should be injected into agent turns.
+    pub fn inject_completions_into_context(&self) -> bool {
+        self.inner.config.inject_completions_into_context
+    }
+
+    /// Starts a shell command asynchronously and returns its running job record.
     #[instrument(
         name = "background.manager.spawn",
         skip(self),
@@ -531,9 +721,15 @@ impl BackgroundManager {
             bg.outcome = tracing::field::Empty
         )
     )]
-    pub(crate) async fn spawn(&self, command: &str) -> Result<BackgroundJob> {
+    pub async fn spawn_background(&self, command: &str) -> Result<BackgroundJob> {
         let started_at = Instant::now();
         let command = command.trim();
+        if !self.inner.config.enabled {
+            let message = "Background task execution is disabled by configuration";
+            self.dispatch_error(None, "spawn", message).await;
+            tracing::Span::current().record("bg.outcome", "disabled");
+            bail!(message);
+        }
         if command.is_empty() {
             self.dispatch_error(None, "spawn", "Background command must not be empty")
                 .await;
@@ -549,13 +745,37 @@ impl BackgroundManager {
 
         let reservation_error = {
             let mut state = self.lock_state("reserve")?;
+            while state.jobs.len() + state.reserved_jobs >= self.inner.config.max_retained_jobs {
+                let oldest_terminal = state.job_order.iter().find_map(|id| {
+                    state
+                        .jobs
+                        .get(id)
+                        .filter(|entry| entry.snapshot.status.is_terminal())
+                        .map(|_| id.clone())
+                });
+                let Some(oldest_terminal) = oldest_terminal else {
+                    break;
+                };
+                state.jobs.remove(&oldest_terminal);
+                state.job_order.retain(|id| id != &oldest_terminal);
+                state
+                    .completed_notifications
+                    .retain(|id| id != &oldest_terminal);
+            }
             if state.active_jobs >= self.inner.config.max_concurrent_jobs {
                 Some(format!(
                     "Background concurrency limit reached ({})",
                     self.inner.config.max_concurrent_jobs
                 ))
+            } else if state.jobs.len() + state.reserved_jobs >= self.inner.config.max_retained_jobs
+            {
+                Some(format!(
+                    "Background retained-job limit reached ({})",
+                    self.inner.config.max_retained_jobs
+                ))
             } else {
                 state.active_jobs += 1;
+                state.reserved_jobs += 1;
                 None
             }
         };
@@ -629,6 +849,12 @@ impl BackgroundManager {
         let (cancel, cancel_rx) = oneshot::channel();
         {
             let mut state = self.lock_state("spawn")?;
+            if state.reserved_jobs == 0 {
+                error!(bg.id = %job.id, "Background retained-job reservation underflow");
+            } else {
+                state.reserved_jobs -= 1;
+            }
+            state.job_order.push_back(id.clone());
             state.jobs.insert(
                 id.clone(),
                 JobEntry {
@@ -639,7 +865,6 @@ impl BackgroundManager {
         }
         self.dispatch_lifecycle(HookEvent::BackgroundSpawned, &job, "spawn")
             .await;
-
         let parent = tracing::Span::current();
         let worker_span = tracing::info_span!(
             parent: &parent,
@@ -684,14 +909,15 @@ impl BackgroundManager {
         Ok(job)
     }
 
+    /// Returns one retained job by ID, or `None` when it is not retained.
     #[instrument(
-        name = "background.manager.get",
+        name = "background.manager.check",
         skip(self, id),
-        fields(bg.backend = "tokio_process", bg.operation = "get", bg.id = %id, bg.count = tracing::field::Empty, bg.status = tracing::field::Empty, bg.exit_code = tracing::field::Empty, bg.duration_ms = tracing::field::Empty, bg.timed_out = tracing::field::Empty, bg.outcome = tracing::field::Empty)
+        fields(bg.backend = "tokio_process", bg.operation = "check", bg.id = %id, bg.count = tracing::field::Empty, bg.status = tracing::field::Empty, bg.exit_code = tracing::field::Empty, bg.duration_ms = tracing::field::Empty, bg.timed_out = tracing::field::Empty, bg.outcome = tracing::field::Empty)
     )]
-    pub(crate) fn get(&self, id: &str) -> Result<Option<BackgroundJob>> {
+    pub fn check_background(&self, id: &str) -> Result<Option<BackgroundJob>> {
         let started_at = Instant::now();
-        let state = self.lock_state("get")?;
+        let state = self.lock_state("check")?;
         let job = state.jobs.get(id).map(|entry| entry.snapshot.clone());
         tracing::Span::current().record("bg.count", i64::from(job.is_some()));
         tracing::Span::current().record("bg.duration_ms", elapsed_ms(started_at));
@@ -709,12 +935,13 @@ impl BackgroundManager {
         Ok(job)
     }
 
+    /// Lists all retained running and terminal jobs.
     #[instrument(
         name = "background.manager.list",
         skip(self),
         fields(bg.backend = "tokio_process", bg.operation = "list", bg.count = tracing::field::Empty, bg.duration_ms = tracing::field::Empty, bg.outcome = tracing::field::Empty)
     )]
-    pub(crate) fn list(&self) -> Result<Vec<BackgroundJob>> {
+    pub fn list_background(&self) -> Result<Vec<BackgroundJob>> {
         let started_at = Instant::now();
         let state = self.lock_state("list")?;
         let jobs = state
@@ -728,12 +955,13 @@ impl BackgroundManager {
         Ok(jobs)
     }
 
+    /// Cancels a running process and waits for its terminal state.
     #[instrument(
         name = "background.manager.cancel",
         skip(self, id),
         fields(bg.backend = "tokio_process", bg.operation = "cancel", bg.id = %id, bg.status = tracing::field::Empty, bg.duration_ms = tracing::field::Empty, bg.timed_out = tracing::field::Empty, bg.outcome = tracing::field::Empty)
     )]
-    pub(crate) async fn cancel_background(&self, id: &str) -> Result<bool> {
+    pub async fn cancel_background(&self, id: &str) -> Result<bool> {
         let started_at = Instant::now();
         let cancel = {
             let mut state = self.lock_state("cancel")?;
@@ -766,7 +994,7 @@ impl BackgroundManager {
             let notified = self.inner.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(job) = self.get(id)?
+            if let Some(job) = self.check_background(id)?
                 && job.status.is_terminal()
             {
                 let duration_ms = elapsed_ms(started_at);
@@ -780,12 +1008,13 @@ impl BackgroundManager {
         }
     }
 
+    /// Drains terminal notifications once, in completion order.
     #[instrument(
         name = "background.manager.drain_notifications",
         skip(self),
         fields(bg.backend = "tokio_process", bg.operation = "drain_notifications", bg.count = tracing::field::Empty, bg.duration_ms = tracing::field::Empty, bg.outcome = tracing::field::Empty)
     )]
-    pub(crate) fn drain_completed(&self) -> Result<Vec<BackgroundJob>> {
+    pub fn drain_notifications(&self) -> Result<Vec<BackgroundJob>> {
         let started_at = Instant::now();
         let mut state = self.lock_state("drain_notifications")?;
         let mut jobs = Vec::new();
@@ -818,6 +1047,11 @@ impl BackgroundManager {
                     error!("Background active-job reservation underflow");
                 } else {
                     state.active_jobs -= 1;
+                }
+                if state.reserved_jobs == 0 {
+                    error!("Background retained-job reservation underflow");
+                } else {
+                    state.reserved_jobs -= 1;
                 }
                 self.inner.changed.notify_waiters();
             }

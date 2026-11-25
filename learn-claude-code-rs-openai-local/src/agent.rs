@@ -217,8 +217,8 @@ impl Agent {
             HookDispatcher::disabled()
         });
         let tasks = hooked_backend(tasks, Arc::clone(&hooks));
-        let background_config = BackgroundConfig::load_or_default("config/background.ron")?;
-        let backgrounds = Arc::new(BackgroundManager::new(
+        let background_config = BackgroundConfig::load_or_default("config/background_tasks.ron")?;
+        let backgrounds = Arc::new(BackgroundManager::with_hooks(
             background_config,
             Arc::clone(&hooks),
         )?);
@@ -292,7 +292,7 @@ impl Agent {
                 "task_delete" => tools.register(crate::tools::TaskManagementTool::delete(
                     Arc::clone(&runtime.tasks),
                 )),
-                "background_run" => {
+                "background_run" if runtime.backgrounds.is_enabled() => {
                     tools.register(BackgroundTool::run(Arc::clone(&runtime.backgrounds)))
                 }
                 "check_background" => {
@@ -500,10 +500,13 @@ impl Agent {
             .format_for_context(&task_items)
             .await
             .context("Failed to format durable task context")?;
-        let background_notifications = self
-            .backgrounds
-            .drain_completed()
-            .context("Failed to drain completed background notifications")?;
+        let background_notifications = if self.backgrounds.inject_completions_into_context() {
+            self.backgrounds
+                .drain_notifications()
+                .context("Failed to drain completed background notifications")?
+        } else {
+            Vec::new()
+        };
         let static_prompt = if self.depth == 0 {
             self.prompts
                 .render_active()
@@ -1071,14 +1074,14 @@ mod tests {
         .unwrap();
         let job = agent
             .backgrounds
-            .spawn("printf 'turn-boundary-ready'")
+            .spawn_background("printf 'turn-boundary-ready'")
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if agent
                     .backgrounds
-                    .get(&job.id)
+                    .check_background(&job.id)
                     .unwrap()
                     .is_some_and(|job| job.status.is_terminal())
                 {

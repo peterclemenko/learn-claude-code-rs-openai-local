@@ -1,5 +1,5 @@
 mod agent;
-mod background;
+pub mod background;
 mod compactor;
 mod context_window;
 mod error_recovery;

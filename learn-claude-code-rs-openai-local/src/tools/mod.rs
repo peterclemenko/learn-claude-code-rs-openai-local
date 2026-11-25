@@ -492,7 +492,7 @@ mod tests {
         registry.register(TaskInspectionTool::check(Arc::new(NoopTaskBackend)));
         registry.register(TaskInspectionTool::inspect(Arc::new(NoopTaskBackend)));
         let background = Arc::new(
-            BackgroundManager::new(
+            BackgroundManager::with_hooks(
                 BackgroundConfig::default(),
                 Arc::new(HookDispatcher::disabled()),
             )
@@ -628,7 +628,7 @@ mod tests {
 
         let todo_state = Arc::new(Mutex::new(TodoState::default()));
         let manager = Arc::new(
-            BackgroundManager::new(
+            BackgroundManager::with_hooks(
                 BackgroundConfig::default(),
                 Arc::new(HookDispatcher::disabled()),
             )
@@ -683,7 +683,7 @@ mod tests {
         let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if manager
-                    .list()
+                    .list_background()
                     .unwrap()
                     .iter()
                     .any(|job| job.status.as_str() == "completed")
@@ -719,7 +719,9 @@ mod tests {
         for command in ["/mode plan", "/profile strict"] {
             permissions.handle_command(command).unwrap();
             assert_eq!(
-                permissions.check("background_run", "printf safe").0,
+                permissions
+                    .check("background_run", r#"{"command":"printf safe"}"#)
+                    .0,
                 PermissionBehavior::Deny
             );
             assert_eq!(

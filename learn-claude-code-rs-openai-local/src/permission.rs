@@ -251,7 +251,7 @@ impl PermissionManager {
             PermissionMode::Default | PermissionMode::Auto => {}
         }
 
-        if tool_name == "bash"
+        if matches!(tool_name, "bash" | "background_run")
             && (config.is_some_and(|config| config.safety_checks_enabled)
                 || self
                     .active_profile
@@ -535,7 +535,7 @@ fn matching_rule<'a>(
 
 fn permission_value(tool_name: &str, payload: &str) -> Result<String> {
     let field = match tool_name {
-        "bash" => "command",
+        "bash" | "background_run" => "command",
         "read_file" | "write_file" | "edit_file" => "path",
         _ => return Ok(payload.to_owned()),
     };
@@ -670,6 +670,24 @@ mod tests {
             )"#,
         );
         directory.write(
+            "background_run.ron",
+            r#"ToolPermissionConfig(
+                tool_name: "background_run",
+                default_behavior: Ask,
+                safety_checks_enabled: true,
+                rules: [],
+            )"#,
+        );
+        directory.write(
+            "check_background.ron",
+            r#"ToolPermissionConfig(
+                tool_name: "check_background",
+                default_behavior: Allow,
+                safety_checks_enabled: false,
+                rules: [],
+            )"#,
+        );
+        directory.write(
             "read_file.ron",
             r#"ToolPermissionConfig(
                 tool_name: "read_file",
@@ -700,6 +718,25 @@ mod tests {
                 assert_eq!(
                     manager.check("bash", "bash[1]{command}:\nrm -rf /").0,
                     PermissionBehavior::Deny
+                );
+                assert_eq!(
+                    manager
+                        .check("background_run", r#"{"command":"sudo rm -rf /tmp"}"#)
+                        .0,
+                    PermissionBehavior::Deny
+                );
+                assert_eq!(
+                    manager
+                        .check(
+                            "background_run",
+                            "background_run[1]{command}:\nprintf 'safe'"
+                        )
+                        .0,
+                    PermissionBehavior::Ask
+                );
+                assert_eq!(
+                    manager.check("check_background", "{}").0,
+                    PermissionBehavior::Allow
                 );
             },
         );

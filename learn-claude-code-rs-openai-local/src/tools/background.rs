@@ -170,7 +170,7 @@ impl ToonTool for BackgroundTool {
                 let command = request
                     .command
                     .context("background_run requires a non-empty command")?;
-                let job = self.manager.spawn(&command).await?;
+                let job = self.manager.spawn_background(&command).await?;
                 tracing::Span::current().record("bg.id", job.id.as_str());
                 tracing::Span::current().record("bg.count", 1i64);
                 toon_table(
@@ -183,13 +183,13 @@ impl ToonTool for BackgroundTool {
                 if let Some(id) = request.id {
                     let job = self
                         .manager
-                        .get(&id)?
+                        .check_background(&id)?
                         .with_context(|| format!("Background job '{id}' was not found"))?;
                     tracing::Span::current().record("bg.id", id.as_str());
                     tracing::Span::current().record("bg.count", 1i64);
                     render_job(&job)
                 } else {
-                    let jobs = self.manager.list()?;
+                    let jobs = self.manager.list_background()?;
                     tracing::Span::current().record("bg.count", jobs.len());
                     render_jobs(&jobs)
                 }
@@ -273,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn background_tools_accept_toon_and_json_and_report_missing_ids() {
         let manager = Arc::new(
-            BackgroundManager::new(
+            BackgroundManager::with_hooks(
                 BackgroundConfig::default(),
                 Arc::new(HookDispatcher::disabled()),
             )
@@ -287,7 +287,7 @@ mod tests {
             .await
             .unwrap();
         let json_job = manager
-            .list()
+            .list_background()
             .unwrap()
             .into_iter()
             .find(|job| job.command == "printf 'json-command'")
@@ -299,7 +299,7 @@ mod tests {
             .await
             .unwrap();
         let toon_job = manager
-            .list()
+            .list_background()
             .unwrap()
             .into_iter()
             .find(|job| job.command == "printf 'toon-command'")
@@ -309,11 +309,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if manager
-                    .get(&json_job.id)
+                    .check_background(&json_job.id)
                     .unwrap()
                     .is_some_and(|job| job.status.is_terminal())
                     && manager
-                        .get(&toon_job.id)
+                        .check_background(&toon_job.id)
                         .unwrap()
                         .is_some_and(|job| job.status.is_terminal())
                 {
@@ -385,7 +385,7 @@ mod tests {
             .collect();
         let hooks = Arc::new(HookDispatcher::from_config(HookConfig { rules }).with_native(native));
         let manager = Arc::new(
-            BackgroundManager::new(BackgroundConfig::default(), Arc::clone(&hooks)).unwrap(),
+            BackgroundManager::with_hooks(BackgroundConfig::default(), Arc::clone(&hooks)).unwrap(),
         );
         let permissions = Arc::new(Mutex::new(permissions));
         let mut registry = ToolRegistry::with_permissions_and_hooks(
