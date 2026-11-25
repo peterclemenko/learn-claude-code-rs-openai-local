@@ -21,6 +21,11 @@ pub(crate) enum HookEvent {
     TaskCompleted,
     TaskUnblocked,
     TaskDeleted,
+    BackgroundSpawned,
+    BackgroundCompleted,
+    BackgroundTimedOut,
+    BackgroundFailed,
+    BackgroundCancelled,
 }
 
 impl HookEvent {
@@ -42,6 +47,11 @@ impl HookEvent {
             Self::TaskCompleted => "TaskCompleted",
             Self::TaskUnblocked => "TaskUnblocked",
             Self::TaskDeleted => "TaskDeleted",
+            Self::BackgroundSpawned => "BackgroundSpawned",
+            Self::BackgroundCompleted => "BackgroundCompleted",
+            Self::BackgroundTimedOut => "BackgroundTimedOut",
+            Self::BackgroundFailed => "BackgroundFailed",
+            Self::BackgroundCancelled => "BackgroundCancelled",
         }
     }
 }

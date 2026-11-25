@@ -355,6 +355,11 @@ impl std::str::FromStr for HookEvent {
             "TaskCompleted" => Ok(Self::TaskCompleted),
             "TaskUnblocked" => Ok(Self::TaskUnblocked),
             "TaskDeleted" => Ok(Self::TaskDeleted),
+            "BackgroundSpawned" => Ok(Self::BackgroundSpawned),
+            "BackgroundCompleted" => Ok(Self::BackgroundCompleted),
+            "BackgroundTimedOut" => Ok(Self::BackgroundTimedOut),
+            "BackgroundFailed" => Ok(Self::BackgroundFailed),
+            "BackgroundCancelled" => Ok(Self::BackgroundCancelled),
             _ => Err(()),
         }
     }

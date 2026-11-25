@@ -1,3 +1,4 @@
+mod background;
 mod bash;
 mod file;
 mod memory;
@@ -24,6 +25,7 @@ use crate::{
     types::toon_table,
 };
 
+pub(crate) use background::BackgroundTool;
 pub use bash::BashTool;
 pub use file::ReadFileTool;
 pub use memory::MemoryTool;
@@ -449,14 +451,17 @@ mod tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
     use super::{
-        BashTool, ReadFileTool, TaskInspectionTool, TodoTool, ToolExecutionMetrics, ToolRegistry,
-        ToonTool,
+        BackgroundTool, BashTool, MemoryTool, ReadFileTool, TaskInspectionTool, TaskManagementTool,
+        TodoTool, ToolExecutionMetrics, ToolRegistry, ToonTool,
     };
     use crate::{
+        background::{BackgroundConfig, BackgroundManager},
         error_recovery::{ErrorRecoveryConfig, ErrorRecoveryEngine},
         hooks::HookDispatcher,
-        permission::PermissionManager,
+        memory::NoopMemoryBackend,
+        permission::{PermissionBehavior, PermissionManager},
         tasks::NoopTaskBackend,
+        tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskSystemConfig},
         types::TodoState,
     };
 
@@ -486,16 +491,28 @@ mod tests {
         registry.register(TodoTool::new(Arc::new(Mutex::new(TodoState::default()))));
         registry.register(TaskInspectionTool::check(Arc::new(NoopTaskBackend)));
         registry.register(TaskInspectionTool::inspect(Arc::new(NoopTaskBackend)));
+        let background = Arc::new(
+            BackgroundManager::new(
+                BackgroundConfig::default(),
+                Arc::new(HookDispatcher::disabled()),
+            )
+            .unwrap(),
+        );
+        registry.register(BackgroundTool::run(Arc::clone(&background)));
+        registry.register(BackgroundTool::check(background));
         let tools = registry.openai_tools();
 
-        assert_eq!(tools.len(), 5);
-        assert!(matches!(tools[0], ChatCompletionTools::Function(_)));
-        let ChatCompletionTools::Function(function_tool) = &tools[0] else {
-            panic!("Expected a function tool at index 0");
-        };
-        assert!(function_tool.function.parameters.is_none());
+        assert_eq!(tools.len(), 7);
+        let bash_tool = tools
+            .iter()
+            .find_map(|tool| match tool {
+                ChatCompletionTools::Function(tool) if tool.function.name == "bash" => Some(tool),
+                _ => None,
+            })
+            .expect("Bash function tool should be registered");
+        assert!(bash_tool.function.parameters.is_none());
         assert!(
-            function_tool
+            bash_tool
                 .function
                 .description
                 .as_deref()
@@ -508,6 +525,8 @@ mod tests {
                 "check_tasks[1]{status,ready_only,owner,tag,label,query,limit}:",
             ),
             ("inspect_task", "inspect_task[1]{id}:"),
+            ("background_run", "background_run[1]{command}:"),
+            ("check_background", "check_background[1]{id}:"),
         ] {
             assert!(tools.iter().any(|tool| {
                 let ChatCompletionTools::Function(tool) = tool else {
@@ -568,6 +587,146 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn background_tools_coexist_with_existing_builtin_tools_concurrently() {
+        let storage_dir = std::env::temp_dir().join(format!(
+            "background-tool-compat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let task_config = TaskSystemConfig {
+            backend: "naive_task_system".to_owned(),
+            storage_dir: storage_dir.clone(),
+            list_limit: 20,
+            backend_options: Default::default(),
+        };
+        let backend = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
+        backend
+            .create_task(TaskCreateInput {
+                id: Some("compat-task".to_owned()),
+                subject: "Compatibility task".to_owned(),
+                description: "Task backend remains usable".to_owned(),
+                ..TaskCreateInput::default()
+            })
+            .await
+            .unwrap();
+        let backend: Arc<dyn TaskBackend> = backend;
+        let read_path = std::env::temp_dir().join(format!(
+            "background-tool-read-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&read_path, "file-read-ready").unwrap();
+
+        let todo_state = Arc::new(Mutex::new(TodoState::default()));
+        let manager = Arc::new(
+            BackgroundManager::new(
+                BackgroundConfig::default(),
+                Arc::new(HookDispatcher::disabled()),
+            )
+            .unwrap(),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(BashTool);
+        registry.register(ReadFileTool);
+        registry.register(TodoTool::new(Arc::clone(&todo_state)));
+        registry.register(MemoryTool::new(Arc::new(NoopMemoryBackend)));
+        registry.register(TaskManagementTool::list(Arc::clone(&backend)));
+        registry.register(TaskManagementTool::get(Arc::clone(&backend)));
+        registry.register(TaskInspectionTool::check(Arc::clone(&backend)));
+        registry.register(TaskInspectionTool::inspect(Arc::clone(&backend)));
+        registry.register(BackgroundTool::run(Arc::clone(&manager)));
+        registry.register(BackgroundTool::check(Arc::clone(&manager)));
+
+        let path_payload = format!("read_file[1]{{path}}:\n{}", read_path.display());
+        let (background, bash, file, todo, memory, task_list, task_get) = tokio::join!(
+            registry.dispatch_with_metrics(
+                "background_run",
+                r#"{"command":"printf 'background-ready'"}"#
+            ),
+            registry.dispatch_with_metrics("bash", r#"{"command":"printf 'sync-ready'"}"#),
+            registry.dispatch_with_metrics("read_file", &path_payload),
+            registry.dispatch_with_metrics(
+                "todo_write",
+                "todo_write[1]{id,description,status}:\n1,Shared state remains isolated,Pending"
+            ),
+            registry.dispatch_with_metrics("memory", r#"{"action":"list"}"#),
+            registry.dispatch_with_metrics("task_list", r#"{"limit":5}"#),
+            registry.dispatch_with_metrics("task_get", r#"{"id":"compat-task"}"#),
+        );
+
+        assert!(background.unwrap().output.contains("background_job[1]"));
+        assert!(bash.unwrap().output.contains("sync-ready"));
+        assert!(file.unwrap().output.contains("file-read-ready"));
+        assert!(
+            todo.unwrap()
+                .output
+                .contains("Shared state remains isolated")
+        );
+        assert!(memory.unwrap().output.contains("memories[0]"));
+        assert!(task_list.unwrap().output.contains("compat-task"));
+        assert!(
+            task_get
+                .unwrap()
+                .output
+                .contains("Task backend remains usable")
+        );
+        assert_eq!(todo_state.lock().unwrap().tasks.len(), 1);
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if manager
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .any(|job| job.status.as_str() == "completed")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(completed.is_ok());
+        let background_list = registry
+            .dispatch_with_metrics("check_background", "{}")
+            .await
+            .unwrap();
+        assert!(background_list.output.contains("background-ready"));
+
+        let _ = fs::remove_file(read_path);
+        let _ = tokio::fs::remove_dir_all(storage_dir).await;
+    }
+
+    #[test]
+    fn background_permissions_are_mode_aware_and_inspection_is_read_only() {
+        let permissions_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("config/permissions");
+        let mut permissions = PermissionManager::load(&permissions_dir).unwrap();
+        assert_eq!(
+            permissions.check("background_run", "printf safe").0,
+            PermissionBehavior::Ask
+        );
+        for command in ["/mode plan", "/profile strict"] {
+            permissions.handle_command(command).unwrap();
+            assert_eq!(
+                permissions.check("background_run", "printf safe").0,
+                PermissionBehavior::Deny
+            );
+            assert_eq!(
+                permissions.check("check_background", "{}").0,
+                PermissionBehavior::Allow
+            );
+        }
     }
 
     #[tokio::test]

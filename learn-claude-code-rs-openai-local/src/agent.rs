@@ -22,6 +22,10 @@ use tracing::{Instrument, info, instrument, warn};
 #[cfg(test)]
 use crate::memory::NoopMemoryBackend;
 use crate::{
+    background::{
+        BackgroundConfig, BackgroundManager,
+        format_notifications as format_background_notifications,
+    },
     compactor::{CompactionConfig, ContextCompactor},
     context_window::{ContextWindowProvider, OllamaContextWindowProvider},
     error_recovery::{ErrorKind, ErrorRecoveryConfig, ErrorRecoveryEngine, RecoveryAction},
@@ -37,7 +41,7 @@ use crate::{
         TaskBackend, TaskFilter, TaskStatus, build_task_system_from_config,
         config::TaskSystemConfig, hooked_backend,
     },
-    tools::{BashTool, ReadFileTool, TodoTool, ToolRegistry},
+    tools::{BackgroundTool, BashTool, ReadFileTool, TodoTool, ToolRegistry},
     types::{AgentRonConfig, SubagentConfig, TodoState, toon_table},
 };
 
@@ -79,6 +83,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) hooks: Arc<HookDispatcher>,
     pub(crate) memory: Arc<dyn MemoryBackend>,
     pub(crate) tasks: Arc<dyn TaskBackend>,
+    pub(crate) backgrounds: Arc<BackgroundManager>,
     pub(crate) prompts: Arc<PromptManager>,
 }
 
@@ -98,6 +103,7 @@ pub struct Agent {
     recovery: Arc<ErrorRecoveryEngine>,
     memory: Arc<dyn MemoryBackend>,
     tasks: Arc<dyn TaskBackend>,
+    backgrounds: Arc<BackgroundManager>,
     prompts: Arc<PromptManager>,
 }
 
@@ -211,6 +217,11 @@ impl Agent {
             HookDispatcher::disabled()
         });
         let tasks = hooked_backend(tasks, Arc::clone(&hooks));
+        let background_config = BackgroundConfig::load_or_default("config/background.ron")?;
+        let backgrounds = Arc::new(BackgroundManager::new(
+            background_config,
+            Arc::clone(&hooks),
+        )?);
         let runtime = AgentRuntime {
             client,
             context_window_provider,
@@ -222,6 +233,7 @@ impl Agent {
             hooks,
             memory,
             tasks,
+            backgrounds,
             prompts: Arc::clone(&prompts),
         };
         let allowed_tools = config.allowed_tools.clone();
@@ -280,6 +292,12 @@ impl Agent {
                 "task_delete" => tools.register(crate::tools::TaskManagementTool::delete(
                     Arc::clone(&runtime.tasks),
                 )),
+                "background_run" => {
+                    tools.register(BackgroundTool::run(Arc::clone(&runtime.backgrounds)))
+                }
+                "check_background" => {
+                    tools.register(BackgroundTool::check(Arc::clone(&runtime.backgrounds)))
+                }
                 "delegate_task" if !runtime.subagents.is_empty() => {
                     tools.register(DelegateTaskTool::new(
                         config.clone(),
@@ -321,6 +339,7 @@ impl Agent {
             recovery: Arc::clone(&runtime.recovery),
             memory: Arc::clone(&runtime.memory),
             tasks: Arc::clone(&runtime.tasks),
+            backgrounds: Arc::clone(&runtime.backgrounds),
             prompts: Arc::clone(&runtime.prompts),
         }
     }
@@ -481,6 +500,10 @@ impl Agent {
             .format_for_context(&task_items)
             .await
             .context("Failed to format durable task context")?;
+        let background_notifications = self
+            .backgrounds
+            .drain_completed()
+            .context("Failed to drain completed background notifications")?;
         let static_prompt = if self.depth == 0 {
             self.prompts
                 .render_active()
@@ -498,6 +521,10 @@ impl Agent {
         }
         system_prompt.push_str("\n\nActive durable tasks (TOON):\n");
         system_prompt.push_str(&task_context);
+        if !background_notifications.is_empty() {
+            system_prompt.push_str("\n\nCompleted background jobs (TOON):\n");
+            system_prompt.push_str(&format_background_notifications(&background_notifications));
+        }
         if !skill_context.is_empty() {
             system_prompt.push_str("\n\nRelevant skill instructions:\n");
             system_prompt.push_str(&skill_context);
@@ -958,10 +985,16 @@ mod tests {
             active_prompt: None,
             temperature: 0.1,
             max_turns: 5,
-            allowed_tools: ["bash", "read_file", "todo_write", "delegate_task"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            allowed_tools: [
+                "bash",
+                "read_file",
+                "todo_write",
+                "delegate_task",
+                "check_background",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             subagents: vec![
                 SubagentConfig {
                     name: "code_runner".to_owned(),
@@ -1016,6 +1049,70 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn background_notifications_are_injected_at_turn_boundaries_without_role_drift() {
+        let client = Arc::new(MockChatClient::new(vec![
+            response(
+                None,
+                vec![tool_call("check-bg", "check_background", json!({}))],
+            ),
+            response(Some("Background work was checked."), vec![]),
+        ]));
+        let agent = Agent::new_with_chat_client(
+            test_config(),
+            Arc::new(Mutex::new(TodoState::default())),
+            Arc::new(MockContextWindow {
+                context_window_tokens: 16_384,
+            }),
+            client.clone(),
+        )
+        .unwrap();
+        let job = agent
+            .backgrounds
+            .spawn("printf 'turn-boundary-ready'")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if agent
+                    .backgrounds
+                    .get(&job.id)
+                    .unwrap()
+                    .is_some_and(|job| job.status.is_terminal())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background job did not finish before the agent turn");
+
+        let mut messages: Vec<ChatCompletionRequestMessage> = serde_json::from_value(json!([
+            {"role":"system","content":"Agent instructions."},
+            {"role":"user","content":"Check background work."}
+        ]))
+        .unwrap();
+        assert_eq!(
+            agent.run_turns(&mut messages).await.unwrap(),
+            "Background work was checked."
+        );
+
+        let requests = client.requests();
+        assert_eq!(requests.len(), 2);
+        let first_request = serde_json::to_string(&requests[0].messages).unwrap();
+        assert!(first_request.contains("background_notifications"));
+        assert!(first_request.contains("turn-boundary-ready"));
+        let final_roles = serde_json::to_value(&messages).unwrap();
+        let roles = final_roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
     }
 
     #[tokio::test]

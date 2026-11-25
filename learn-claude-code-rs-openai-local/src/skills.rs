@@ -281,6 +281,8 @@ fn validate_manifest(manifest: &SkillManifest, path: &Path) -> Result<()> {
         "inspect_task",
         "task_update",
         "task_delete",
+        "background_run",
+        "check_background",
     ];
     let mut seen_tools = BTreeSet::new();
     for tool in &manifest.required_tools {

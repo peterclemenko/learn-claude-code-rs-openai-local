@@ -16,6 +16,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "task_list",
     "check_tasks",
     "inspect_task",
+    "check_background",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -173,6 +174,8 @@ impl PermissionManager {
             "delegate_task",
             "memory",
             "select_system_prompt",
+            "background_run",
+            "check_background",
         ]
         .into_iter()
         .map(|tool_name| {

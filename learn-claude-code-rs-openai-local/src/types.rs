@@ -135,6 +135,8 @@ fn default_agent_tools() -> Vec<String> {
         "task_list",
         "task_update",
         "task_delete",
+        "background_run",
+        "check_background",
         "select_system_prompt",
     ]
     .into_iter()
@@ -266,6 +268,8 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
                 | "inspect_task"
                 | "task_update"
                 | "task_delete"
+                | "background_run"
+                | "check_background"
                 | "select_system_prompt"
         ) {
             bail!("{owner} declares unknown tool '{tool}'");

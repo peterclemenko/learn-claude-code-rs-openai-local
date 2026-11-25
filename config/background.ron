@@ -1,0 +1,9 @@
+// Limits for asynchronous shell jobs started by the background tools.
+(
+    // Maximum number of running jobs, including jobs reserved during process startup.
+    max_concurrent_jobs: 4,
+    // Per-job wall-clock limit; timed-out processes and their process group are terminated.
+    default_timeout_secs: 300,
+    // Aggregate retained stdout and stderr per job. Pipes continue draining after this cap.
+    max_output_bytes: 65536,
+)
