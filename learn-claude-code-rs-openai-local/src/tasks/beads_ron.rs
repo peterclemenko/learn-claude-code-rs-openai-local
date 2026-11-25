@@ -999,6 +999,11 @@ fn task_for(store: &BeadGraphStore, id: &str) -> Option<TaskItem> {
 fn task_item(bead: &BeadRecord) -> TaskItem {
     let mut task = bead.task.clone();
     task.status = bead.status.as_task_status();
+    task.metadata
+        .insert("issue_type".to_owned(), bead.issue_type.clone());
+    task.metadata.insert("notes".to_owned(), bead.notes.clone());
+    task.metadata
+        .insert("comments".to_owned(), bead.comments.join("|"));
     task
 }
 

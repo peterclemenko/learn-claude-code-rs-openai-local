@@ -1,3 +1,4 @@
 (
-    active_prompt: "default",
+    // The initial prompt slot; the matching file is config/prompts/coding.ron.
+    default_prompt: "coding",
 )

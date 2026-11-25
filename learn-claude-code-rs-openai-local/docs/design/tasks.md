@@ -132,9 +132,10 @@ configured `Arc<dyn TaskBackend>`:
   `deferred`/`cancelled`; `all` leaves status unfiltered. `ready_only` selects
   pending tasks with no unresolved blockers. `tag` and `label` are equivalent
   exact-match filters, and `query` searches subject and description text.
-- Its output is a TOON `tasks[N]{id,status,priority,subject,blocker_count,owner,tags}:`
-  table preceded by a count/limit summary. Empty results include an explicit
-  no-match message. Requested limits are capped at the configured task list
+- Its output is a TOON `task_query[1]{count,limit,max_limit,ready_only,limit_capped,message}:`
+  summary followed by a `tasks[N]{id,status,priority,subject,blocker_count,owner,tags}:`
+  table. Empty results include the explicit no-match message and an empty
+  `tasks[0]` table. Requested limits are capped at the configured task list
   maximum, including for custom backends.
 - `inspect_task` accepts JSON or `inspect_task[1]{id}:` and returns a one-row
   `task_detail` TOON table with the complete description, status, priority,

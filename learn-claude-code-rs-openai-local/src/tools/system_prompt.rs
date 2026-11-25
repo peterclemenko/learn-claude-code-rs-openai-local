@@ -32,7 +32,7 @@ impl ToonTool for SelectSystemPromptTool {
     }
 
     fn description(&self) -> &'static str {
-        "List available RON system prompt templates or switch the active prompt. JSON: {action:\"list|switch\",name:\"default\"}. TOON signature is select_system_prompt[1]{action,name}:"
+        "List available RON system prompt templates or switch the active prompt. JSON: {action:\"list|switch\",name:\"coding\"}. TOON signature is select_system_prompt[1]{action,name}:"
     }
 
     fn parameters_signature(&self) -> &'static str {

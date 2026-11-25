@@ -15,11 +15,26 @@ The available placeholders include `{workspace_path}`, `{operating_system}`, `{r
 
 Prompt selection is resolved in this order:
 
-1. Default: `config/prompts/default.ron`
-2. Config: `active_prompt` in `config/prompts.ron`
-3. CLI: `--prompt-name <name>`, `--prompt-template <name>`, or `--system-prompt <name>`
+1. Required `default_prompt` in `config/prompts.ron` selects the initial named slot (currently `coding`).
+2. Optional `active_prompt` in `config/agent.ron` overrides that initial slot.
+3. CLI: `--prompt-name <name>`, `--prompt-template <name>`, or `--system-prompt <name>` overrides both.
 
-Later sources override earlier sources. Names may be `default` or `default.ron`, but selections cannot contain separators, absolute paths, `..`, or symlinks outside `config/prompts/`.
+For example:
+
+```ron
+(
+    default_prompt: "coding",
+)
+```
+
+Prompt files are named slots such as `coding.ron`, `concise.ron`, and
+`snarky_joker.ron`; there is no special `default.ron`. `PromptManager` loads
+the configured `default_prompt` rather than inferring a default from a
+reserved filename. The filename stem and `metadata.name` must match, preventing
+a slot from silently loading a differently named persona. Prompt selections
+may include the `.ron` suffix, but cannot contain separators, absolute paths,
+`..`, or symlinks outside `config/prompts/`. Missing or invalid prompt config
+is reported instead of silently falling back to another template.
 
 ## Runtime API
 

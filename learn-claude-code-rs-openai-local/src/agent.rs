@@ -146,7 +146,7 @@ impl Agent {
             .parent()
             .unwrap()
             .join("config/prompts");
-        let prompts = Arc::new(PromptManager::new(prompt_dir).unwrap());
+        let prompts = Arc::new(PromptManager::new(prompt_dir, "coding").unwrap());
         Self::new_with_chat_client_and_compaction(
             config,
             todo_state,
@@ -1047,6 +1047,7 @@ mod tests {
                         .parent()
                         .unwrap()
                         .join("config/prompts"),
+                    "coding",
                 )
                 .unwrap(),
             ),
@@ -1156,6 +1157,7 @@ mod tests {
                         .parent()
                         .unwrap()
                         .join("config/prompts"),
+                    "coding",
                 )
                 .unwrap(),
             ),
@@ -1235,6 +1237,7 @@ mod tests {
                         .parent()
                         .unwrap()
                         .join("config/prompts"),
+                    "coding",
                 )
                 .unwrap(),
             ),

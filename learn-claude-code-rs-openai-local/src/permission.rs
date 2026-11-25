@@ -851,7 +851,8 @@ mod tests {
                     .parent()
                     .unwrap()
                     .join("config/prompts");
-                let prompt_manager = crate::prompt::PromptManager::new(prompt_dir).unwrap();
+                let prompt_manager =
+                    crate::prompt::PromptManager::new(prompt_dir, "coding").unwrap();
                 let outcome = prompt_manager
                     .select_prompt_sync(
                         "concise",

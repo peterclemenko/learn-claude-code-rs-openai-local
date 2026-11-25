@@ -130,6 +130,21 @@ impl PromptTemplate {
                 "Prompt metadata name must not be empty".to_owned(),
             ));
         }
+        let expected_name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| {
+                PromptError::InvalidSelection(format!(
+                    "Prompt path {} does not have a valid filename",
+                    path.display()
+                ))
+            })?;
+        if template.metadata.name != expected_name {
+            return Err(PromptError::InvalidSelection(format!(
+                "Prompt metadata name '{}' does not match filename '{expected_name}'",
+                template.metadata.name
+            )));
+        }
         info!(
             prompt.name = %template.metadata.name,
             prompt.path = %path.display(),
@@ -203,9 +218,99 @@ pub struct PromptManager {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Prompt configuration selecting the initial named prompt slot.
 pub struct PromptConfig {
-    #[serde(default)]
-    pub active_prompt: Option<String>,
+    /// Filename stem or `.ron` filename of the initial prompt template.
+    pub default_prompt: String,
+}
+
+impl PromptConfig {
+    /// Loads the configured default prompt name from a RON file.
+    ///
+    /// # Arguments
+    /// * `path` - Path to the RON prompt-selection configuration.
+    ///
+    /// # Errors
+    /// Returns [`PromptError::Io`] when the file cannot be read,
+    /// [`PromptError::Parse`] when its RON does not match this schema, or
+    /// [`PromptError::InvalidSelection`] when `default_prompt` is empty.
+    #[instrument(name = "prompt.config.load", skip(path))]
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, PromptError> {
+        let path = path.as_ref();
+        let contents = fs::read_to_string(path).map_err(|error| {
+            PromptError::Io(format!(
+                "Failed to read prompt config {}: {error}",
+                path.display()
+            ))
+        })?;
+        let config: Self = ron::from_str(&contents).map_err(|error| {
+            PromptError::Parse(format!(
+                "Failed to parse prompt config {}: {error}",
+                path.display()
+            ))
+        })?;
+        if config.default_prompt.trim().is_empty() {
+            return Err(PromptError::InvalidSelection(
+                "Prompt config default_prompt must not be empty".to_owned(),
+            ));
+        }
+        Ok(config)
+    }
+}
+
+#[instrument(
+    name = "prompt.selection.resolve_path",
+    skip(directory),
+    fields(prompt.selection = %selection)
+)]
+fn resolve_prompt_selection(
+    directory: &Path,
+    selection: &str,
+) -> Result<(String, PathBuf), PromptError> {
+    let selection = selection.trim();
+    if selection.is_empty() {
+        return Err(PromptError::InvalidSelection(
+            "Prompt name must not be empty".to_owned(),
+        ));
+    }
+    if selection.contains('\\')
+        || selection.contains('/')
+        || selection.starts_with('.')
+        || Path::new(selection).is_absolute()
+    {
+        return Err(PromptError::PathTraversal(format!(
+            "Prompt selection '{selection}' must be a filename inside the prompt directory"
+        )));
+    }
+    let name = selection.strip_suffix(".ron").unwrap_or(selection);
+    if name.is_empty() || name.contains("..") {
+        return Err(PromptError::PathTraversal(format!(
+            "Prompt selection '{selection}' contains traversal or is invalid"
+        )));
+    }
+    if name
+        .chars()
+        .any(|character| !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_'))
+    {
+        return Err(PromptError::InvalidSelection(format!(
+            "Prompt name '{name}' contains invalid characters"
+        )));
+    }
+    let path = directory.join(format!("{name}.ron"));
+    let canonical = fs::canonicalize(&path).map_err(|error| {
+        PromptError::NotFound(format!(
+            "Prompt '{}' was not found in {}: {error}",
+            name,
+            directory.display()
+        ))
+    })?;
+    if canonical.parent().is_none_or(|parent| parent != directory) {
+        return Err(PromptError::PathTraversal(format!(
+            "Prompt '{}' resolves outside the prompt directory",
+            name
+        )));
+    }
+    Ok((name.to_owned(), canonical))
 }
 
 impl PromptManager {
@@ -237,8 +342,21 @@ impl PromptManager {
             rendered_prompt: rendered,
         })
     }
-    #[instrument(name = "prompt.manager.load", skip(directory))]
-    pub fn new(directory: impl AsRef<Path>) -> Result<Self, PromptError> {
+    /// Loads the configured default prompt from a prompt directory.
+    ///
+    /// # Arguments
+    /// * `directory` - Directory containing named RON prompt slots.
+    /// * `default_prompt` - Filename stem or `.ron` filename selected by config.
+    ///
+    /// # Errors
+    /// Returns [`PromptError`] when the directory or selected prompt is invalid,
+    /// unreadable, or has metadata that does not match its filename.
+    #[instrument(
+        name = "prompt.manager.load",
+        skip(directory),
+        fields(prompt.default = %default_prompt)
+    )]
+    pub fn new(directory: impl AsRef<Path>, default_prompt: &str) -> Result<Self, PromptError> {
         let directory = directory.as_ref();
         let directory = fs::canonicalize(directory).map_err(|error| {
             PromptError::Io(format!(
@@ -252,63 +370,21 @@ impl PromptManager {
                 directory.display()
             )));
         }
-        let default_path = directory.join("default.ron");
-        let template = PromptTemplate::load(&default_path)?;
-        let name = template.metadata.name.clone();
+        let (name, path) = resolve_prompt_selection(&directory, default_prompt)?;
+        let template = PromptTemplate::load(&path)?;
         Ok(Self {
             directory: Arc::new(directory),
             active: Arc::new(RwLock::new(ActivePromptState { name, template })),
         })
     }
 
+    #[instrument(
+        name = "prompt.selection.resolve",
+        skip(self),
+        fields(prompt.selection = %selection)
+    )]
     pub fn resolve_selection(&self, selection: &str) -> Result<(String, PathBuf), PromptError> {
-        let selection = selection.trim();
-        if selection.is_empty() {
-            return Err(PromptError::InvalidSelection(
-                "Prompt name must not be empty".to_owned(),
-            ));
-        }
-        if selection.contains('\\')
-            || selection.contains('/')
-            || selection.starts_with('.')
-            || Path::new(selection).is_absolute()
-        {
-            return Err(PromptError::PathTraversal(format!(
-                "Prompt selection '{selection}' must be a filename inside the prompt directory"
-            )));
-        }
-        let name = selection.strip_suffix(".ron").unwrap_or(selection);
-        if name.is_empty() || name.contains("..") {
-            return Err(PromptError::PathTraversal(format!(
-                "Prompt selection '{selection}' contains traversal or is invalid"
-            )));
-        }
-        if name
-            .chars()
-            .any(|character| !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_'))
-        {
-            return Err(PromptError::InvalidSelection(format!(
-                "Prompt name '{name}' contains invalid characters"
-            )));
-        }
-        let path = self.directory.join(format!("{name}.ron"));
-        let canonical = fs::canonicalize(&path).map_err(|error| {
-            PromptError::NotFound(format!(
-                "Prompt '{}' was not found in {}: {error}",
-                name,
-                self.directory.display()
-            ))
-        })?;
-        if canonical
-            .parent()
-            .is_none_or(|parent| parent != self.directory.as_ref())
-        {
-            return Err(PromptError::PathTraversal(format!(
-                "Prompt '{}' resolves outside the prompt directory",
-                name
-            )));
-        }
-        Ok((name.to_owned(), canonical))
+        resolve_prompt_selection(self.directory.as_path(), selection)
     }
 
     pub fn list_available(&self) -> Result<Vec<String>, PromptError> {
@@ -402,14 +478,20 @@ mod tests {
     }
 
     #[test]
-    fn renders_default_and_switches_to_concise() {
+    fn loads_configured_coding_prompt_and_switches_to_concise() {
         crate::test_telemetry::run_test_case(
-            "prompt::tests::renders_default_and_switches_to_concise",
+            "prompt::tests::loads_configured_coding_prompt_and_switches_to_concise",
             || {
-                let manager = PromptManager::new(project_prompt_dir()).unwrap();
-                let default = manager.render_active().unwrap();
-                assert!(default.contains("## Identity"));
-                assert!(default.contains("helpful local coding assistant"));
+                let prompt_dir = project_prompt_dir();
+                let config =
+                    PromptConfig::load(prompt_dir.parent().unwrap().join("prompts.ron")).unwrap();
+                assert_eq!(config.default_prompt, "coding");
+                assert!(!prompt_dir.join("default.ron").exists());
+                let manager = PromptManager::new(prompt_dir, &config.default_prompt).unwrap();
+                assert_eq!(manager.active_name().unwrap(), "coding");
+                let initial = manager.render_active().unwrap();
+                assert!(initial.contains("## Identity"));
+                assert!(initial.contains("helpful local coding assistant"));
 
                 let switched = manager
                     .select_prompt_sync("concise.ron", PromptChangeSource::ProgrammaticApi)
@@ -443,13 +525,43 @@ mod tests {
         crate::test_telemetry::run_test_case(
             "prompt::tests::rejects_prompt_path_traversal",
             || {
-                let manager = PromptManager::new(project_prompt_dir()).unwrap();
-                for selection in ["../default", "/etc/passwd", r"..\default", "default/other"] {
+                let manager = PromptManager::new(project_prompt_dir(), "coding").unwrap();
+                for selection in ["../coding", "/etc/passwd", r"..\coding", "coding/other"] {
                     assert!(matches!(
                         manager.resolve_selection(selection),
                         Err(PromptError::PathTraversal(_))
                     ));
                 }
+            },
+        );
+    }
+
+    #[test]
+    fn rejects_prompt_metadata_that_does_not_match_its_slot() {
+        crate::test_telemetry::run_test_case(
+            "prompt::tests::rejects_prompt_metadata_that_does_not_match_its_slot",
+            || {
+                let directory = std::env::temp_dir().join(format!(
+                    "prompt-slot-validation-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::copy(
+                    project_prompt_dir().join("snarky_joker.ron"),
+                    directory.join("coding.ron"),
+                )
+                .unwrap();
+
+                assert!(matches!(
+                    PromptManager::new(&directory, "coding"),
+                    Err(PromptError::InvalidSelection(message))
+                        if message.contains("does not match filename")
+                ));
+                std::fs::remove_dir_all(directory).unwrap();
             },
         );
     }
@@ -463,7 +575,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("otel-prompt-tests")));
 
-        let manager = PromptManager::new(project_prompt_dir()).unwrap();
+        let manager = PromptManager::new(project_prompt_dir(), "coding").unwrap();
         let _subscriber_guard = tracing::subscriber::set_default(subscriber);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             manager

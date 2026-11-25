@@ -128,6 +128,7 @@ async fn run() -> Result<()> {
     let args = Args::parse();
     let config = AgentRonConfig::load(&args.config)?;
     let compaction_config = CompactionConfig::load(&args.compaction_config)?;
+    let prompt_config = PromptConfig::load("config/prompts.ron")?;
     let telemetry = init_telemetry(
         config.telemetry.enabled,
         &config.telemetry.service_name,
@@ -138,20 +139,17 @@ async fn run() -> Result<()> {
         .parent()
         .unwrap()
         .join("config/prompts");
-    let prompt_manager = Arc::new(PromptManager::new(prompt_dir)?);
+    let prompt_manager = Arc::new(PromptManager::new(
+        prompt_dir,
+        &prompt_config.default_prompt,
+    )?);
     let agent = Agent::new_with_prompts(
         config.clone(),
         Arc::clone(&todo_state),
         compaction_config.clone(),
         Arc::clone(&prompt_manager),
     )?;
-    let prompt_config = std::fs::read_to_string("config/prompts.ron")
-        .ok()
-        .and_then(|contents| ron::from_str::<PromptConfig>(&contents).ok());
-    let legacy_prompt_name = prompt_config
-        .as_ref()
-        .and_then(|config| config.active_prompt.as_deref());
-    if let Some(prompt_name) = config.active_prompt.as_deref().or(legacy_prompt_name) {
+    if let Some(prompt_name) = config.active_prompt.as_deref() {
         prompt_manager
             .select_prompt(prompt_name, PromptChangeSource::Config)
             .await?;

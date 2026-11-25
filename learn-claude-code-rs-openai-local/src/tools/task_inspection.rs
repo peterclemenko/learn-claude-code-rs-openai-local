@@ -236,9 +236,6 @@ impl TaskInspectionTool {
                 message.to_owned(),
             ],
         );
-        if count == 0 {
-            return Ok((output, count));
-        }
         output.push('\n');
         output.push_str(&format_task_list(&tasks));
         Ok((output, count))
@@ -284,7 +281,7 @@ impl super::ToonTool for TaskInspectionTool {
     fn result_signature(&self) -> &'static str {
         match self.operation {
             InspectionOperation::Check => {
-                "tasks[N]{id,status,priority,subject,blocker_count,owner,tags}:"
+                "task_query[1]{count,limit,max_limit,ready_only,limit_capped,message}:\ntasks[N]{id,status,priority,subject,blocker_count,owner,tags}:"
             }
             InspectionOperation::Inspect => {
                 "task_detail[1]{id,subject,description,status,priority,issue_type,owner,tags,blocked_by,blocks,notes,comments,metadata,created_at,updated_at}:"
@@ -604,6 +601,27 @@ mod tests {
             assert!(detail.contains("keep the migration safe"));
             assert!(detail.contains("feature"));
             assert!(detail.contains("Rust blocked item"));
+
+            if backend_name == "beads_ron" {
+                let default_type = backend
+                    .create_task(TaskCreateInput {
+                        subject: "Default type bead".to_owned(),
+                        description: "Uses the Beads task type by default".to_owned(),
+                        ..TaskCreateInput::default()
+                    })
+                    .await
+                    .unwrap();
+                let default_detail = TaskInspectionTool::inspect(Arc::clone(&backend))
+                    .execute(&serde_json::json!({"id": default_type.id}).to_string())
+                    .await
+                    .unwrap();
+                assert!(
+                    default_detail
+                        .lines()
+                        .nth(1)
+                        .is_some_and(|row| row.split(',').any(|cell| cell == "\"task\""))
+                );
+            }
             std::fs::remove_dir_all(path).unwrap();
         }
     }
@@ -616,6 +634,10 @@ mod tests {
             .await
             .unwrap();
         assert!(list.contains("No tasks match the requested filters."));
+        assert!(list.contains("tasks[0]{id,status,priority,subject,blocker_count,owner,tags}:"));
+        let signature = TaskInspectionTool::check(Arc::clone(&backend)).result_signature();
+        assert!(signature.contains("task_query[1]{"));
+        assert!(signature.contains("tasks[N]{"));
         let missing = TaskInspectionTool::inspect(backend)
             .execute(r#"{"id":"missing"}"#)
             .await
