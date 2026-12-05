@@ -28,6 +28,7 @@ use crate::{
     },
     compactor::{CompactionConfig, ContextCompactor},
     context_window::{ContextWindowProvider, OllamaContextWindowProvider},
+    cron::CronScheduler,
     error_recovery::{ErrorKind, ErrorRecoveryConfig, ErrorRecoveryEngine, RecoveryAction},
     hooks::{
         HookConfig, HookContext, HookDecision, HookDispatcher, HookEvent, RecoveryDiagnostics,
@@ -85,12 +86,13 @@ pub(crate) struct AgentRuntime {
     pub(crate) tasks: Arc<dyn TaskBackend>,
     pub(crate) backgrounds: Arc<BackgroundManager>,
     pub(crate) prompts: Arc<PromptManager>,
+    pub(crate) cron: Arc<CronScheduler>,
 }
 
 pub struct Agent {
     client: Arc<dyn ChatCompletionClient>,
     config: AgentRonConfig,
-    tools: ToolRegistry,
+    tools: Arc<ToolRegistry>,
     todo_state: Arc<Mutex<TodoState>>,
     context_window_provider: Arc<dyn ContextWindowProvider>,
     compactor: ContextCompactor,
@@ -105,6 +107,7 @@ pub struct Agent {
     tasks: Arc<dyn TaskBackend>,
     backgrounds: Arc<BackgroundManager>,
     prompts: Arc<PromptManager>,
+    cron: Arc<CronScheduler>,
 }
 
 impl Agent {
@@ -222,6 +225,13 @@ impl Agent {
             background_config,
             Arc::clone(&hooks),
         )?);
+        let cron = Arc::new(CronScheduler::load_or_default(
+            "config/cron.ron",
+            Arc::clone(&hooks),
+        )?);
+        if cron.is_enabled() {
+            let _scheduler_task = cron.start();
+        }
         let runtime = AgentRuntime {
             client,
             context_window_provider,
@@ -235,6 +245,7 @@ impl Agent {
             tasks,
             backgrounds,
             prompts: Arc::clone(&prompts),
+            cron,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -306,6 +317,18 @@ impl Agent {
                         depth_limit,
                     ));
                 }
+                "schedule_cron" => tools.register(crate::tools::ScheduleCronTool::new(Arc::clone(
+                    &runtime.cron,
+                ))),
+                "manage_cron" => {
+                    tools.register(crate::tools::ManageCronTool::new(Arc::clone(&runtime.cron)))
+                }
+                "list_cron" => {
+                    tools.register(crate::tools::ListCronTool::new(Arc::clone(&runtime.cron)))
+                }
+                "get_cron" => {
+                    tools.register(crate::tools::GetCronTool::new(Arc::clone(&runtime.cron)))
+                }
                 "delegate_task" => {
                     warn!(
                         agent = %config.name,
@@ -318,6 +341,8 @@ impl Agent {
             }
         }
 
+        let tools = Arc::new(tools);
+        runtime.cron.set_executor(tools.clone());
         let model = config.model.clone();
         Self {
             client: Arc::clone(&runtime.client),
@@ -341,6 +366,7 @@ impl Agent {
             tasks: Arc::clone(&runtime.tasks),
             backgrounds: Arc::clone(&runtime.backgrounds),
             prompts: Arc::clone(&runtime.prompts),
+            cron: Arc::clone(&runtime.cron),
         }
     }
 
@@ -527,6 +553,16 @@ impl Agent {
         if !background_notifications.is_empty() {
             system_prompt.push_str("\n\nCompleted background jobs (TOON):\n");
             system_prompt.push_str(&format_background_notifications(&background_notifications));
+        }
+        let cron_notifications = self
+            .cron
+            .drain_notifications()
+            .context("Failed to drain scheduled cron notifications")?;
+        if !cron_notifications.is_empty() {
+            system_prompt.push_str("\n\nScheduled cron runs (TOON):\n");
+            system_prompt.push_str(&crate::cron::CronScheduler::format_notifications(
+                &cron_notifications,
+            ));
         }
         if !skill_context.is_empty() {
             system_prompt.push_str("\n\nRelevant skill instructions:\n");

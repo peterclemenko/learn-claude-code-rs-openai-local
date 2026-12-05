@@ -360,6 +360,15 @@ impl std::str::FromStr for HookEvent {
             "BackgroundTimedOut" => Ok(Self::BackgroundTimedOut),
             "BackgroundFailed" => Ok(Self::BackgroundFailed),
             "BackgroundCancelled" => Ok(Self::BackgroundCancelled),
+            "CronRegistered" => Ok(Self::CronRegistered),
+            "CronUpdated" => Ok(Self::CronUpdated),
+            "CronDeleted" => Ok(Self::CronDeleted),
+            "CronPaused" => Ok(Self::CronPaused),
+            "CronResumed" => Ok(Self::CronResumed),
+            "CronTriggered" => Ok(Self::CronTriggered),
+            "CronCompleted" => Ok(Self::CronCompleted),
+            "CronSkipped" => Ok(Self::CronSkipped),
+            "CronFailed" => Ok(Self::CronFailed),
             _ => Err(()),
         }
     }

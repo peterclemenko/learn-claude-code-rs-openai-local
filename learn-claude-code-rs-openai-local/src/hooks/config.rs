@@ -26,6 +26,15 @@ pub(crate) enum HookEvent {
     BackgroundTimedOut,
     BackgroundFailed,
     BackgroundCancelled,
+    CronRegistered,
+    CronUpdated,
+    CronDeleted,
+    CronPaused,
+    CronResumed,
+    CronTriggered,
+    CronCompleted,
+    CronSkipped,
+    CronFailed,
 }
 
 impl HookEvent {
@@ -52,6 +61,15 @@ impl HookEvent {
             Self::BackgroundTimedOut => "BackgroundTimedOut",
             Self::BackgroundFailed => "BackgroundFailed",
             Self::BackgroundCancelled => "BackgroundCancelled",
+            Self::CronRegistered => "CronRegistered",
+            Self::CronUpdated => "CronUpdated",
+            Self::CronDeleted => "CronDeleted",
+            Self::CronPaused => "CronPaused",
+            Self::CronResumed => "CronResumed",
+            Self::CronTriggered => "CronTriggered",
+            Self::CronCompleted => "CronCompleted",
+            Self::CronSkipped => "CronSkipped",
+            Self::CronFailed => "CronFailed",
         }
     }
 }

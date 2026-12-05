@@ -7,7 +7,7 @@ AgentRonConfig(
     temperature: 0.1,
     max_turns: 8,
     skills_dir: "../skills",
-    allowed_tools: ["bash", "read_file", "todo_write", "delegate_task", "memory", "task_create", "task_get", "task_list", "check_tasks", "inspect_task", "task_update", "task_delete", "background_run", "check_background", "select_system_prompt"],
+    allowed_tools: ["bash", "read_file", "todo_write", "delegate_task", "memory", "task_create", "task_get", "task_list", "check_tasks", "inspect_task", "task_update", "task_delete", "background_run", "check_background", "schedule_cron", "manage_cron", "list_cron", "get_cron", "select_system_prompt"],
     subagents: [
         SubagentConfig(
             name: "code_runner",

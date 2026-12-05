@@ -1,0 +1,11 @@
+// Scheduled and recurring task configuration.
+(
+    enabled: true,
+    tick_interval_ms: 1000,
+    max_concurrent_jobs: 4,
+    max_jobs: 100,
+    misfire_policy: Skip,
+    default_timeout_secs: 300,
+    persist_state_path: "config/cron.state.ron",
+    jobs: [],
+)

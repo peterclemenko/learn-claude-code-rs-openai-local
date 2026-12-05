@@ -1,7 +1,7 @@
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **learn-claude-code-rs-openai-local** (1728 symbols, 4646 relationships, 150 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **learn-claude-code-rs-openai-local-private** (1888 symbols, 5162 relationships, 164 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
@@ -24,10 +24,10 @@ This project is indexed by GitNexus as **learn-claude-code-rs-openai-local** (17
 
 | Resource | Use for |
 |----------|---------|
-| `gitnexus://repo/learn-claude-code-rs-openai-local/context` | Codebase overview, check index freshness |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/clusters` | All functional areas |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/processes` | All execution flows |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/process/{name}` | Step-by-step execution trace |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/context` | Codebase overview, check index freshness |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/clusters` | All functional areas |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/processes` | All execution flows |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/process/{name}` | Step-by-step execution trace |
 
 ## CLI
 

@@ -2,7 +2,7 @@ Markdown
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **learn-claude-code-rs-openai-local** (1728 symbols, 4646 relationships, 150 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **learn-claude-code-rs-openai-local-private** (1888 symbols, 5162 relationships, 164 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
@@ -25,10 +25,10 @@ This project is indexed by GitNexus as **learn-claude-code-rs-openai-local** (17
 
 | Resource | Use for |
 |----------|---------|
-| `gitnexus://repo/learn-claude-code-rs-openai-local/context` | Codebase overview, check index freshness |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/clusters` | All functional areas |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/processes` | All execution flows |
-| `gitnexus://repo/learn-claude-code-rs-openai-local/process/{name}` | Step-by-step execution trace |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/context` | Codebase overview, check index freshness |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/clusters` | All functional areas |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/processes` | All execution flows |
+| `gitnexus://repo/learn-claude-code-rs-openai-local-private/process/{name}` | Step-by-step execution trace |
 
 ## CLI
 
@@ -65,6 +65,11 @@ This project is indexed by GitNexus as **learn-claude-code-rs-openai-local** (17
   - Every agent turn, subagent delegation, tool invocation (including GitNexus and Context7 calls), and graph memory query **MUST** emit OpenTelemetry spans (`tracing` + `opentelemetry`) tagged with trace context, duration, token usage, and target symbol/crate metadata.
 - **Exhaustive Documentation:**
   - Every public struct, trait, function, error variant, and RON configuration block **MUST** include comprehensive `///` rustdoc comments (covering arguments, return values, panics/errors, and architectural *why*) as well as structured `#[instrument]` attributes.
+- **Tool Usage Documentation:**
+  - Every agent tool implemented in `learn-claude-code-rs-openai-local/src/tools/` **MUST** have usage instructions in a corresponding Markdown file under `docs/tools/`.
+  - Use the tool name as the filename (for example, `bash` -> `docs/tools/bash.md`; `task_create` -> `docs/tools/task_create.md`).
+  - Each tool guide MUST document the tool's purpose, TOON and JSON input forms when supported, required/optional fields, result format, permission behavior, and important errors or constraints.
+  - Keep `docs/tools/toolguide.md` as the index and add or update the tool's entry whenever a tool is added, renamed, or removed.
 
 ---
 

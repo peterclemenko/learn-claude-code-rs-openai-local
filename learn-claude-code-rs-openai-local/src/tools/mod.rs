@@ -1,5 +1,6 @@
 mod background;
 mod bash;
+mod cron;
 mod file;
 mod memory;
 mod system_prompt;
@@ -27,6 +28,7 @@ use crate::{
 
 pub(crate) use background::BackgroundTool;
 pub use bash::BashTool;
+pub(crate) use cron::{GetCronTool, ListCronTool, ManageCronTool, ScheduleCronTool};
 pub use file::ReadFileTool;
 pub use memory::MemoryTool;
 pub use system_prompt::SelectSystemPromptTool;
@@ -70,6 +72,27 @@ pub struct ToolRegistry {
     hooks: Arc<HookDispatcher>,
     recovery: Arc<ErrorRecoveryEngine>,
     failure_attempts: Mutex<BTreeMap<String, u32>>,
+}
+
+#[async_trait]
+impl crate::cron::CronJobExecutor for ToolRegistry {
+    async fn execute(
+        &self,
+        action: &crate::cron::CronAction,
+        _timeout_secs: u64,
+    ) -> Result<String> {
+        match action {
+            crate::cron::CronAction::Prompt(prompt) => {
+                Ok(format!("bounded scheduled prompt: {prompt}"))
+            }
+            crate::cron::CronAction::Tool { name, payload } => self.dispatch(name, payload).await,
+            crate::cron::CronAction::BackgroundShell(command) => {
+                let payload = serde_json::json!({"command": command}).to_string();
+                self.dispatch("bash", &payload).await
+            }
+            crate::cron::CronAction::Noop => Ok("scheduled action recorded".to_owned()),
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -451,8 +474,9 @@ mod tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
     use super::{
-        BackgroundTool, BashTool, MemoryTool, ReadFileTool, TaskInspectionTool, TaskManagementTool,
-        TodoTool, ToolExecutionMetrics, ToolRegistry, ToonTool,
+        BackgroundTool, BashTool, GetCronTool, ListCronTool, ManageCronTool, MemoryTool,
+        ReadFileTool, ScheduleCronTool, TaskInspectionTool, TaskManagementTool, TodoTool,
+        ToolExecutionMetrics, ToolRegistry, ToonTool,
     };
     use crate::{
         background::{BackgroundConfig, BackgroundManager},
@@ -500,9 +524,20 @@ mod tests {
         );
         registry.register(BackgroundTool::run(Arc::clone(&background)));
         registry.register(BackgroundTool::check(background));
+        let cron = Arc::new(
+            crate::cron::CronScheduler::with_hooks(
+                crate::cron::config::CronConfig::default(),
+                Arc::new(HookDispatcher::disabled()),
+            )
+            .unwrap(),
+        );
+        registry.register(ScheduleCronTool::new(Arc::clone(&cron)));
+        registry.register(ManageCronTool::new(Arc::clone(&cron)));
+        registry.register(ListCronTool::new(Arc::clone(&cron)));
+        registry.register(GetCronTool::new(cron));
         let tools = registry.openai_tools();
 
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 11);
         let bash_tool = tools
             .iter()
             .find_map(|tool| match tool {
@@ -527,6 +562,13 @@ mod tests {
             ("inspect_task", "inspect_task[1]{id}:"),
             ("background_run", "background_run[1]{command}:"),
             ("check_background", "check_background[1]{id}:"),
+            (
+                "schedule_cron",
+                "schedule_cron[1]{action,id,name,schedule}:",
+            ),
+            ("manage_cron", "manage_cron[1]{action,id}:"),
+            ("list_cron", "list_cron[1]{id}:"),
+            ("get_cron", "get_cron[1]{id}:"),
         ] {
             assert!(tools.iter().any(|tool| {
                 let ChatCompletionTools::Function(tool) = tool else {

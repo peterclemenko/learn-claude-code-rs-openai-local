@@ -120,6 +120,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_provider_reads_active_context_size_from_api() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

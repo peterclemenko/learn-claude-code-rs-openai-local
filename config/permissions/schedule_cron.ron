@@ -1,0 +1,6 @@
+(
+    tool_name: "schedule_cron",
+    default_behavior: Ask,
+    safety_checks_enabled: false,
+    rules: [],
+)

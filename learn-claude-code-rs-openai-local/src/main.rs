@@ -2,6 +2,7 @@ mod agent;
 pub mod background;
 mod compactor;
 mod context_window;
+pub mod cron;
 mod error_recovery;
 mod hooks;
 pub mod memory;
@@ -173,6 +174,7 @@ async fn run() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::time::timeout(Duration::from_secs(3600), run())
         .await

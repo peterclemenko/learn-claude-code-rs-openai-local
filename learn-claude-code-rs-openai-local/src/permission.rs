@@ -17,6 +17,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "check_tasks",
     "inspect_task",
     "check_background",
+    "list_cron",
+    "get_cron",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -176,6 +178,10 @@ impl PermissionManager {
             "select_system_prompt",
             "background_run",
             "check_background",
+            "schedule_cron",
+            "manage_cron",
+            "list_cron",
+            "get_cron",
         ]
         .into_iter()
         .map(|tool_name| {
@@ -860,6 +866,24 @@ mod tests {
                 );
                 assert_eq!(
                     manager.check("read_file", r#"{"path":"README.md"}"#).0,
+                    PermissionBehavior::Allow
+                );
+                assert_eq!(
+                    manager.check("schedule_cron", r#"{"action":"create"}"#).0,
+                    PermissionBehavior::Deny
+                );
+                assert_eq!(
+                    manager
+                        .check("manage_cron", r#"{"action":"pause","id":"job"}"#)
+                        .0,
+                    PermissionBehavior::Deny
+                );
+                assert_eq!(
+                    manager.check("list_cron", "{}").0,
+                    PermissionBehavior::Allow
+                );
+                assert_eq!(
+                    manager.check("get_cron", r#"{"id":"job"}"#).0,
                     PermissionBehavior::Allow
                 );
             },
