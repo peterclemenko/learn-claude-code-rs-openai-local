@@ -45,9 +45,21 @@ mod otel_cron_tests {
 
     use async_trait::async_trait;
     use chrono::Utc;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
 
     use super::*;
-    use crate::{hooks::HookDispatcher, test_telemetry::run_test_case};
+    use crate::{
+        hooks::{
+            HookConfig, HookDispatcher,
+            config::{FailureMode, HookBackend, HookMatcher, HookRule},
+            dispatcher::{NativeHook, NativeHookRegistry},
+            runner::{HookContext, HookResponse},
+        },
+        test_telemetry::run_test_case,
+    };
 
     fn test_config() -> CronConfig {
         CronConfig {
@@ -71,6 +83,60 @@ mod otel_cron_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             Ok("ok".to_owned())
         }
+    }
+
+    struct FailingExecutor;
+
+    #[async_trait]
+    impl CronJobExecutor for FailingExecutor {
+        async fn execute(&self, _action: &CronAction, _timeout_secs: u64) -> Result<String> {
+            bail!("deterministic executor failure")
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CronHookCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl NativeHook for CronHookCapture {
+        async fn execute(&self, context: HookContext) -> anyhow::Result<HookResponse> {
+            self.0.lock().unwrap().push(context.event);
+            Ok(HookResponse::default())
+        }
+    }
+
+    fn cron_capture_hooks() -> (Arc<HookDispatcher>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = [
+            HookEvent::CronRegistered,
+            HookEvent::CronUpdated,
+            HookEvent::CronDeleted,
+            HookEvent::CronPaused,
+            HookEvent::CronResumed,
+            HookEvent::CronTriggered,
+            HookEvent::CronCompleted,
+            HookEvent::CronSkipped,
+            HookEvent::CronFailed,
+        ];
+        let rules = events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| HookRule {
+                id: format!("cron-test-{index}"),
+                name: format!("capture-{}", event.as_name()),
+                event,
+                matcher: HookMatcher::All,
+                timeout_ms: 1000,
+                failure_mode: FailureMode::FailOpen,
+                backend: HookBackend::Native {
+                    name: "capture".to_owned(),
+                },
+            })
+            .collect();
+        let mut native = NativeHookRegistry::default();
+        native.register("capture", CronHookCapture(Arc::clone(&captured)));
+        let hooks = HookDispatcher::from_config(HookConfig { rules }).with_native(native);
+        (Arc::new(hooks), captured)
     }
 
     #[test]
@@ -174,6 +240,321 @@ mod otel_cron_tests {
                     notifications
                         .iter()
                         .any(|notification| notification.status == "skipped")
+                );
+            },
+        )
+        .await;
+    }
+
+    #[test]
+    fn otel_cron_config_and_schedule_failure_modes_are_rejected() {
+        run_test_case(
+            "cron::otel_cron_config_and_schedule_failure_modes_are_rejected",
+            || {
+                let absent = std::env::temp_dir().join(format!(
+                    "absent-cron-config-{}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                ));
+                let config = CronConfig::load_or_default(&absent).unwrap();
+                assert_eq!(config, CronConfig::default());
+
+                for invalid in [
+                    CronConfig {
+                        tick_interval_ms: 0,
+                        ..CronConfig::default()
+                    },
+                    CronConfig {
+                        max_concurrent_jobs: 0,
+                        ..CronConfig::default()
+                    },
+                    CronConfig {
+                        max_jobs: 0,
+                        ..CronConfig::default()
+                    },
+                    CronConfig {
+                        default_timeout_secs: 0,
+                        ..CronConfig::default()
+                    },
+                ] {
+                    assert!(invalid.validate().is_err());
+                }
+
+                assert!(
+                    ScheduleSpec::OneShot {
+                        at: "not-rfc3339".to_owned()
+                    }
+                    .validate()
+                    .is_err()
+                );
+                assert!(CronAction::Prompt(String::new()).validate().is_err());
+                assert!(
+                    CronAction::Tool {
+                        name: String::new(),
+                        payload: "{}".to_owned()
+                    }
+                    .validate()
+                    .is_err()
+                );
+                assert!(
+                    CronAction::BackgroundShell(String::new())
+                        .validate()
+                        .is_err()
+                );
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn otel_cron_recurring_tick_one_shot_and_delete_work() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::otel_cron_recurring_tick_one_shot_and_delete_work",
+            async {
+                let scheduler =
+                    CronScheduler::with_hooks(test_config(), Arc::new(HookDispatcher::disabled()))
+                        .unwrap();
+                let _recurring = scheduler
+                    .create_job(
+                        "recurring".to_owned(),
+                        "Recurring".to_owned(),
+                        ScheduleSpec::Interval { seconds: 1 },
+                        true,
+                        "UTC".to_owned(),
+                        Some(5),
+                        CronAction::Noop,
+                    )
+                    .unwrap();
+                if let Ok(mut state) = scheduler.inner.state.lock() {
+                    state.jobs.get_mut("recurring").unwrap().next_run_at =
+                        Some(rfc3339(Utc::now() - chrono::Duration::seconds(1)));
+                }
+                scheduler.tick().await.unwrap();
+                let notifications = scheduler.drain_notifications().unwrap();
+                assert_eq!(notifications.len(), 1);
+                assert_eq!(notifications[0].status, "completed");
+                let recurring = scheduler.get_job("recurring").unwrap().unwrap();
+                assert_eq!(recurring.run_count, 1);
+                assert!(recurring.enabled);
+
+                let at = rfc3339(Utc::now() + chrono::Duration::seconds(30));
+                let _one_shot = scheduler
+                    .create_job(
+                        "once".to_owned(),
+                        "One shot".to_owned(),
+                        ScheduleSpec::OneShot { at },
+                        true,
+                        "UTC".to_owned(),
+                        Some(5),
+                        CronAction::Noop,
+                    )
+                    .unwrap();
+                scheduler.trigger_now("once").await.unwrap();
+                let one_shot = scheduler.get_job("once").unwrap().unwrap();
+                assert_eq!(one_shot.enabled, false);
+                assert_eq!(one_shot.next_run_at, None);
+                assert_eq!(one_shot.run_count, 1);
+
+                let deleted = scheduler.delete_job("once").unwrap();
+                assert_eq!(deleted.id, "once");
+                assert!(scheduler.get_job("once").unwrap().is_none());
+                assert!(scheduler.delete_job("missing").is_err());
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn otel_cron_executor_failure_is_reported_and_hooked() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::otel_cron_executor_failure_is_reported_and_hooked",
+            async {
+                let (hooks, captured) = cron_capture_hooks();
+                let scheduler =
+                    CronScheduler::with_hooks(test_config(), Arc::clone(&hooks)).unwrap();
+                scheduler.set_executor(Arc::new(FailingExecutor));
+                scheduler
+                    .create_job(
+                        "failure".to_owned(),
+                        "Failure".to_owned(),
+                        ScheduleSpec::Interval { seconds: 60 },
+                        true,
+                        "UTC".to_owned(),
+                        Some(5),
+                        CronAction::Noop,
+                    )
+                    .unwrap();
+
+                let notification = scheduler.trigger_now("failure").await.unwrap();
+                assert_eq!(notification.status, "failed");
+                assert!(
+                    notification
+                        .message
+                        .contains("deterministic executor failure")
+                );
+                let job = scheduler.get_job("failure").unwrap().unwrap();
+                assert_eq!(job.last_run_status, "failed");
+                assert_eq!(job.run_count, 1);
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let events = captured.lock().unwrap().clone();
+                assert!(events.contains(&"CronRegistered".to_owned()));
+                assert!(events.contains(&"CronTriggered".to_owned()));
+                assert!(events.contains(&"CronFailed".to_owned()));
+                assert!(!events.contains(&"CronCompleted".to_owned()));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn otel_cron_lifecycle_updates_pauses_and_resumes_are_hooked() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::otel_cron_lifecycle_updates_pauses_and_resumes_are_hooked",
+            async {
+                let (hooks, captured) = cron_capture_hooks();
+                let scheduler =
+                    CronScheduler::with_hooks(test_config(), Arc::clone(&hooks)).unwrap();
+                scheduler
+                    .create_job(
+                        "lifecycle".to_owned(),
+                        "Lifecycle".to_owned(),
+                        ScheduleSpec::Interval { seconds: 60 },
+                        true,
+                        "UTC".to_owned(),
+                        Some(5),
+                        CronAction::Noop,
+                    )
+                    .unwrap();
+                scheduler
+                    .update_job(
+                        "lifecycle",
+                        Some("Updated lifecycle".to_owned()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                scheduler.pause_job("lifecycle").unwrap();
+                scheduler.resume_job("lifecycle").unwrap();
+                scheduler.delete_job("lifecycle").unwrap();
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let events = captured.lock().unwrap().clone();
+                for expected in [
+                    "CronRegistered",
+                    "CronUpdated",
+                    "CronPaused",
+                    "CronResumed",
+                    "CronDeleted",
+                ] {
+                    assert!(
+                        events.contains(&expected.to_owned()),
+                        "missing hook {expected}"
+                    );
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn otel_cron_validation_limits_duplicates_persistence_and_exports_spans() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::otel_cron_validation_limits_duplicates_persistence_and_exports_spans",
+            async {
+                let path = std::env::temp_dir().join(format!(
+                    "cron-persistence-otel-{}",
+                    Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                ));
+                let exporter = InMemorySpanExporter::default();
+                let provider = SdkTracerProvider::builder()
+                    .with_simple_exporter(exporter.clone())
+                    .build();
+                let subscriber = tracing_subscriber::registry().with(
+                    tracing_opentelemetry::layer().with_tracer(provider.tracer("otel-cron-tests")),
+                );
+
+                let exercise = async {
+                    let config = CronConfig {
+                        max_jobs: 1,
+                        persist_state_path: path.clone(),
+                        ..CronConfig::default()
+                    };
+                    let scheduler = Arc::new(
+                        CronScheduler::with_hooks(config, Arc::new(HookDispatcher::disabled()))
+                            .unwrap(),
+                    );
+                    scheduler
+                        .create_job(
+                            "persisted".to_owned(),
+                            "Persisted".to_owned(),
+                            ScheduleSpec::Interval { seconds: 60 },
+                            true,
+                            "UTC".to_owned(),
+                            Some(5),
+                            CronAction::Noop,
+                        )
+                        .unwrap();
+                    assert!(
+                        scheduler
+                            .create_job(
+                                "overflow".to_owned(),
+                                "Overflow".to_owned(),
+                                ScheduleSpec::Interval { seconds: 60 },
+                                true,
+                                "UTC".to_owned(),
+                                Some(5),
+                                CronAction::Noop,
+                            )
+                            .is_err()
+                    );
+                    assert!(
+                        scheduler
+                            .create_job(
+                                "persisted".to_owned(),
+                                "Duplicate".to_owned(),
+                                ScheduleSpec::Interval { seconds: 60 },
+                                true,
+                                "UTC".to_owned(),
+                                Some(5),
+                                CronAction::Noop,
+                            )
+                            .is_err()
+                    );
+                    scheduler.trigger_now("persisted").await.unwrap();
+                };
+                exercise.with_subscriber(subscriber).await;
+
+                provider.force_flush().unwrap();
+                let spans = exporter.get_finished_spans().unwrap();
+                assert!(
+                    spans
+                        .iter()
+                        .any(|span| span.name.as_ref() == "cron.trigger_now")
+                );
+                assert!(
+                    spans
+                        .iter()
+                        .any(|span| span.name.as_ref() == "cron.job.run")
+                );
+
+                let reloaded = CronScheduler::with_hooks(
+                    CronConfig {
+                        persist_state_path: path,
+                        ..CronConfig::default()
+                    },
+                    Arc::new(HookDispatcher::disabled()),
+                )
+                .unwrap();
+                let persisted = reloaded.get_job("persisted").unwrap().unwrap();
+                assert_eq!(
+                    persisted.run_count, 1,
+                    "persisted state missing run_count: {persisted:?}"
+                );
+                assert_eq!(
+                    persisted.last_run_status, "completed",
+                    "persisted state missing completion status: {persisted:?}"
                 );
             },
         )
@@ -770,6 +1151,7 @@ impl CronScheduler {
                 }
             }
         }
+        self.persist_state();
     }
 
     fn advance_after_misfire(&self, job: &CronJob, skip: bool) -> Result<()> {
