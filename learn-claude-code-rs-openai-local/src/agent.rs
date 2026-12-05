@@ -42,6 +42,7 @@ use crate::{
         TaskBackend, TaskFilter, TaskStatus, build_task_system_from_config,
         config::TaskSystemConfig, hooked_backend,
     },
+    teams::TeamMessageSystem,
     tools::{BackgroundTool, BashTool, ReadFileTool, TodoTool, ToolRegistry},
     types::{AgentRonConfig, SubagentConfig, TodoState, toon_table},
 };
@@ -87,6 +88,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) backgrounds: Arc<BackgroundManager>,
     pub(crate) prompts: Arc<PromptManager>,
     pub(crate) cron: Arc<CronScheduler>,
+    pub(crate) teams: Arc<TeamMessageSystem>,
 }
 
 pub struct Agent {
@@ -108,6 +110,7 @@ pub struct Agent {
     backgrounds: Arc<BackgroundManager>,
     prompts: Arc<PromptManager>,
     cron: Arc<CronScheduler>,
+    teams: Arc<TeamMessageSystem>,
 }
 
 impl Agent {
@@ -229,6 +232,11 @@ impl Agent {
             "config/cron.ron",
             Arc::clone(&hooks),
         )?);
+        let teams = Arc::new(TeamMessageSystem::load_or_default(
+            "config/teams.ron",
+            Arc::clone(&hooks),
+            Arc::clone(&permissions),
+        )?);
         if cron.is_enabled() {
             let _scheduler_task = cron.start();
         }
@@ -246,6 +254,7 @@ impl Agent {
             backgrounds,
             prompts: Arc::clone(&prompts),
             cron,
+            teams,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -367,6 +376,7 @@ impl Agent {
             backgrounds: Arc::clone(&runtime.backgrounds),
             prompts: Arc::clone(&runtime.prompts),
             cron: Arc::clone(&runtime.cron),
+            teams: Arc::clone(&runtime.teams),
         }
     }
 
@@ -563,6 +573,14 @@ impl Agent {
             system_prompt.push_str(&crate::cron::CronScheduler::format_notifications(
                 &cron_notifications,
             ));
+        }
+        let team_messages = self
+            .teams
+            .drain_for_turn(16)
+            .context("Failed to drain team inbox")?;
+        if !team_messages.is_empty() {
+            system_prompt.push_str("\n\nActive agent-team inbox (TOON):\n");
+            system_prompt.push_str(&self.teams.render_drain_toon(&team_messages));
         }
         if !skill_context.is_empty() {
             system_prompt.push_str("\n\nRelevant skill instructions:\n");

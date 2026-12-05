@@ -11,6 +11,7 @@ pub mod prompt;
 mod skills;
 mod subagent;
 pub mod tasks;
+pub mod teams;
 mod telemetry;
 #[cfg(test)]
 mod test_telemetry;

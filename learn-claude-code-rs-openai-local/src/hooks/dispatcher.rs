@@ -369,6 +369,13 @@ impl std::str::FromStr for HookEvent {
             "CronCompleted" => Ok(Self::CronCompleted),
             "CronSkipped" => Ok(Self::CronSkipped),
             "CronFailed" => Ok(Self::CronFailed),
+            "TeamTransportSwitched" => Ok(Self::TeamTransportSwitched),
+            "TeamTransportSwitchFailed" => Ok(Self::TeamTransportSwitchFailed),
+            "TeamConfigUpdated" => Ok(Self::TeamConfigUpdated),
+            "TeamPeerRegistered" => Ok(Self::TeamPeerRegistered),
+            "TeamMessagePublished" => Ok(Self::TeamMessagePublished),
+            "TeamInboxDrained" => Ok(Self::TeamInboxDrained),
+            "TeamInboxError" => Ok(Self::TeamInboxError),
             _ => Err(()),
         }
     }

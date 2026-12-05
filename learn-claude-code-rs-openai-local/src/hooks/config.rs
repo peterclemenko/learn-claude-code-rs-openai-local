@@ -35,6 +35,13 @@ pub(crate) enum HookEvent {
     CronCompleted,
     CronSkipped,
     CronFailed,
+    TeamTransportSwitched,
+    TeamTransportSwitchFailed,
+    TeamConfigUpdated,
+    TeamPeerRegistered,
+    TeamMessagePublished,
+    TeamInboxDrained,
+    TeamInboxError,
 }
 
 impl HookEvent {
@@ -70,6 +77,13 @@ impl HookEvent {
             Self::CronCompleted => "CronCompleted",
             Self::CronSkipped => "CronSkipped",
             Self::CronFailed => "CronFailed",
+            Self::TeamTransportSwitched => "TeamTransportSwitched",
+            Self::TeamTransportSwitchFailed => "TeamTransportSwitchFailed",
+            Self::TeamConfigUpdated => "TeamConfigUpdated",
+            Self::TeamPeerRegistered => "TeamPeerRegistered",
+            Self::TeamMessagePublished => "TeamMessagePublished",
+            Self::TeamInboxDrained => "TeamInboxDrained",
+            Self::TeamInboxError => "TeamInboxError",
         }
     }
 }

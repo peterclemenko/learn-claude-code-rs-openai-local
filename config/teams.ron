@@ -1,0 +1,37 @@
+(
+    backend: "naive",
+    team_id: "default-team",
+    role: "leader",
+    max_queue_depth: 128,
+    turn_inbox_limit: 16,
+    mqtt: (
+        broker_url: "mqtt://127.0.0.1:1883",
+        topics: (
+            publish: "teams/events",
+            subscribe: "teams/#",
+        ),
+        qos: 0,
+        tls: (
+            enabled: false,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        ),
+    ),
+    nats: (
+        servers: ["nats://127.0.0.1:4222"],
+        subject_prefix: "teams",
+        headers: {},
+        jetstream: (
+            enabled: false,
+            stream: "teams",
+            consumer: "agents",
+        ),
+    ),
+    a2a: (
+        peers: [],
+        discovery: true,
+        timeout_ms: 5000,
+        role_mappings: {},
+    ),
+)

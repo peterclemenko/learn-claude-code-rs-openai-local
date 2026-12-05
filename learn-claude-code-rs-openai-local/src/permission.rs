@@ -19,6 +19,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "check_background",
     "list_cron",
     "get_cron",
+    "team_transport_switch",
+    "team_transport_update",
+    "team_a2a_register",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
