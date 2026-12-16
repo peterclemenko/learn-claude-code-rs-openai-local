@@ -15,6 +15,7 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import inputs.systems;
 
+      # Team tests use Rust for naive/A2A mocks and mosquitto/nats-server for broker-backed MQTT/NATS.
       # The NixOS observability module is exported separately below.
       imports = [
         ./nix/modules/devshell.nix

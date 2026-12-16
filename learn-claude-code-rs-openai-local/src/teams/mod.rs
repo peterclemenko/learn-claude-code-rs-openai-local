@@ -15,10 +15,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
@@ -467,40 +467,13 @@ impl TeamMessageSystem {
         recipient: Option<String>,
     ) -> Result<TeamMessage> {
         let message = self.publish(kind, payload_toon, recipient.clone())?;
-        let status = self.transport_status()?;
-        if status.backend == TransportBackend::A2a {
-            let state = self.lock_state()?;
-            let timeout = std::time::Duration::from_millis(state.config.a2a.timeout_ms);
-            let peers = state.config.a2a.peers.clone();
-            let peer = recipient
-                .as_deref()
-                .and_then(|name| peers.iter().find(|peer| peer.name == name))
-                .or_else(|| peers.first())
-                .cloned();
-            drop(state);
-            if let Some(peer) = peer {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|error| anyhow::anyhow!("Failed to build A2A HTTP client: {error}"))?;
-                let mut request = client.post(peer.url).json(&message);
-                if !message.trace_id.is_empty() {
-                    request = request.header(
-                        "traceparent",
-                        format!("00-{}-{}-01", message.trace_id, message.span_id),
-                    );
-                }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("A2A task exchange failed: {error}"))?;
-                if !response.status().is_success() {
-                    bail!(
-                        "A2A peer '{}' returned HTTP {}",
-                        peer.name,
-                        response.status()
-                    );
-                }
+        let config = self.lock_state()?.config.clone();
+        match config.backend {
+            TransportBackend::Naive => {}
+            TransportBackend::Mqtt => mqtt_publish(&config.mqtt, &message).await?,
+            TransportBackend::Nats => nats_publish(&config.nats, &message).await?,
+            TransportBackend::A2a => {
+                a2a_publish(&config.a2a, &message, recipient.as_deref()).await?
             }
         }
         Ok(message)
@@ -661,6 +634,258 @@ fn current_trace_ids() -> (String, String, String) {
     (trace_id, span_id, correlation_id)
 }
 
+#[tracing::instrument(
+    name = "team.transport.mqtt.publish",
+    skip(config, message),
+    fields(team.id = %message.team_id, msg.id = %message.id, msg.outcome = tracing::field::Empty)
+)]
+async fn mqtt_publish(config: &MqttConfig, message: &TeamMessage) -> Result<()> {
+    if config.tls.ca_cert.is_some()
+        || config.tls.client_cert.is_some()
+        || config.tls.client_key.is_some()
+    {
+        bail!("Custom MQTT certificates are not supported by the team transport");
+    }
+    if config.tls.enabled || config.broker_url.starts_with("mqtts://") {
+        ensure_rustls_crypto_provider()?;
+    }
+
+    let mut broker_url =
+        reqwest::Url::parse(&config.broker_url).context("Invalid MQTT broker URL")?;
+    broker_url
+        .query_pairs_mut()
+        .append_pair("client_id", &format!("agent-teams-{}", message.id));
+    let mut options = rumqttc::MqttOptions::parse_url(broker_url.as_str())
+        .context("Invalid MQTT broker options")?;
+    options.set_client_id(format!("agent-teams-{}", message.id));
+    options.set_keep_alive(Duration::from_secs(5));
+    options.set_clean_session(true);
+    if config.tls.enabled && config.broker_url.starts_with("mqtt://") {
+        options.set_transport(rumqttc::Transport::tls_with_default_config());
+    }
+    let (client, mut eventloop) = rumqttc::AsyncClient::new(options, 16);
+    let timeout = Duration::from_secs(10);
+
+    tokio::time::timeout(timeout, async {
+        loop {
+            if matches!(
+                eventloop.poll().await?,
+                rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))
+            ) {
+                break;
+            }
+        }
+        Ok::<(), rumqttc::ConnectionError>(())
+    })
+    .await
+    .context("Timed out connecting to MQTT broker")?
+    .context("Failed to connect to MQTT broker")?;
+
+    let qos = match config.qos {
+        0 => rumqttc::QoS::AtMostOnce,
+        1 => rumqttc::QoS::AtLeastOnce,
+        2 => rumqttc::QoS::ExactlyOnce,
+        _ => bail!("Invalid MQTT QoS {}", config.qos),
+    };
+    let payload = serde_json::to_vec(message).context("Failed to serialize MQTT team message")?;
+    client
+        .publish(&config.topics.publish, qos, false, payload)
+        .await
+        .context("Failed to enqueue MQTT team message")?;
+
+    tokio::time::timeout(timeout, async {
+        loop {
+            match eventloop.poll().await? {
+                rumqttc::Event::Incoming(rumqttc::Packet::PubAck(_))
+                    if qos == rumqttc::QoS::AtLeastOnce =>
+                {
+                    break;
+                }
+                rumqttc::Event::Incoming(rumqttc::Packet::PubComp(_))
+                    if qos == rumqttc::QoS::ExactlyOnce =>
+                {
+                    break;
+                }
+                rumqttc::Event::Outgoing(rumqttc::Outgoing::Publish(_))
+                    if qos == rumqttc::QoS::AtMostOnce =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), rumqttc::ConnectionError>(())
+    })
+    .await
+    .context("Timed out publishing MQTT team message")?
+    .context("Failed to publish MQTT team message")?;
+    tracing::Span::current().record("msg.outcome", "published");
+    Ok(())
+}
+
+#[tracing::instrument(
+    name = "team.transport.nats.publish",
+    skip(config, message),
+    fields(team.id = %message.team_id, msg.id = %message.id, msg.outcome = tracing::field::Empty)
+)]
+async fn nats_publish(config: &NatsConfig, message: &TeamMessage) -> Result<()> {
+    if config
+        .servers
+        .iter()
+        .any(|server| server.starts_with("tls:"))
+    {
+        ensure_rustls_crypto_provider()?;
+    }
+    let servers = config
+        .servers
+        .iter()
+        .map(|server| server.parse::<async_nats::ServerAddr>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Invalid NATS server URL")?;
+    let client = tokio::time::timeout(Duration::from_secs(10), async_nats::connect(servers))
+        .await
+        .context("Timed out connecting to NATS servers")?
+        .context("Failed to connect to NATS servers")?;
+    let subject = format!("{}.messages", config.subject_prefix);
+    let mut headers = async_nats::HeaderMap::new();
+    for (name, value) in &config.headers {
+        if name.eq_ignore_ascii_case("traceparent") {
+            continue;
+        }
+        let name = async_nats::HeaderName::try_from(name.as_str())
+            .context("Invalid configured NATS header name")?;
+        let value = async_nats::HeaderValue::try_from(value.as_str())
+            .context("Invalid configured NATS header value")?;
+        headers.append(name, value);
+    }
+    if !message.trace_id.is_empty() {
+        headers.append(
+            "traceparent",
+            format!("00-{}-{}-01", message.trace_id, message.span_id),
+        );
+    }
+    let payload = serde_json::to_vec(message).context("Failed to serialize NATS team message")?;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        if config.jetstream.enabled {
+            let jetstream = async_nats::jetstream::new(client);
+            jetstream
+                .get_or_create_stream(async_nats::jetstream::stream::Config {
+                    name: config.jetstream.stream.clone(),
+                    subjects: vec![subject.clone()],
+                    ..Default::default()
+                })
+                .await
+                .context("Failed to create or open NATS JetStream")?;
+            let acknowledgement = jetstream
+                .publish_with_headers(subject, headers, payload.into())
+                .await
+                .context("Failed to publish NATS JetStream team message")?;
+            acknowledgement
+                .await
+                .context("NATS JetStream did not acknowledge team message")?;
+        } else {
+            client
+                .publish_with_headers(subject, headers, payload.into())
+                .await
+                .context("Failed to publish NATS team message")?;
+            client
+                .flush()
+                .await
+                .context("Failed to flush NATS team message")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("Timed out publishing NATS team message")??;
+    tracing::Span::current().record("msg.outcome", "published");
+    Ok(())
+}
+
+#[tracing::instrument(
+    name = "team.transport.a2a.publish",
+    skip(config, message, recipient),
+    fields(team.id = %message.team_id, msg.id = %message.id, msg.outcome = tracing::field::Empty)
+)]
+async fn a2a_publish(
+    config: &A2aConfig,
+    message: &TeamMessage,
+    recipient: Option<&str>,
+) -> Result<()> {
+    let peer = recipient
+        .and_then(|name| config.peers.iter().find(|peer| peer.name == name))
+        .or_else(|| config.peers.first());
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+    ensure_rustls_crypto_provider()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(config.timeout_ms))
+        .build()
+        .context("Failed to build A2A HTTP client")?;
+    let endpoint = if config.discovery {
+        if let Some(discovery_url) = peer.discovery_url.as_deref() {
+            let response = client
+                .get(discovery_url)
+                .send()
+                .await
+                .context("A2A Agent Card discovery request failed")?;
+            if !response.status().is_success() {
+                bail!("A2A Agent Card server returned HTTP {}", response.status());
+            }
+            let card = response
+                .json::<serde_json::Value>()
+                .await
+                .context("Failed to decode A2A Agent Card")?;
+            let endpoint = card
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .context("A2A Agent Card is missing its url field")?;
+            let discovered_peer = A2aPeer {
+                url: endpoint.to_owned(),
+                ..peer.clone()
+            };
+            config::validate_a2a_peer(&discovered_peer)
+                .context("A2A Agent Card contains an invalid peer URL")?;
+            endpoint.to_owned()
+        } else {
+            peer.url.clone()
+        }
+    } else {
+        peer.url.clone()
+    };
+    let mut request = client.post(endpoint).json(message);
+    if !message.trace_id.is_empty() {
+        request = request.header(
+            "traceparent",
+            format!("00-{}-{}-01", message.trace_id, message.span_id),
+        );
+    }
+    let response = request.send().await.context("A2A task exchange failed")?;
+    if !response.status().is_success() {
+        bail!(
+            "A2A peer '{}' returned HTTP {}",
+            peer.name,
+            response.status()
+        );
+    }
+    tracing::Span::current().record("msg.outcome", "published");
+    Ok(())
+}
+
+#[allow(deprecated)]
+fn ensure_rustls_crypto_provider() -> Result<()> {
+    if rustls::crypto::CryptoProvider::get_default().is_none()
+        && rustls::crypto::ring::default_provider()
+            .install_default()
+            .is_err()
+        && rustls::crypto::CryptoProvider::get_default().is_none()
+    {
+        bail!("Failed to install the rustls ring crypto provider");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,9 +896,16 @@ mod tests {
         types::parse_toon_table,
     };
     use async_trait::async_trait;
+    use futures_util::StreamExt;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
-    use std::path::Path;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        path::Path,
+        thread,
+        time::Duration,
+    };
     use tracing::{Instrument, instrument::WithSubscriber};
     use tracing_subscriber::prelude::*;
 
@@ -913,5 +1145,272 @@ mod tests {
                 .any(|span| span.name.as_ref() == "team.inbox.drain")
         );
         provider.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Mosquitto broker; run just test-teams-brokers"]
+    async fn mqtt_broker_integration_publishes_team_messages() -> Result<()> {
+        let broker_url = std::env::var("S15_MQTT_BROKER_URL")
+            .context("S15_MQTT_BROKER_URL must be set by just test-teams-brokers")?;
+        let topic = format!(
+            "s15/integration/{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let mut subscriber_url =
+            reqwest::Url::parse(&broker_url).context("Invalid test MQTT broker URL")?;
+        subscriber_url
+            .query_pairs_mut()
+            .append_pair("client_id", "team-mqtt-integration-subscriber");
+        let options = rumqttc::MqttOptions::parse_url(subscriber_url.as_str())
+            .context("Invalid test MQTT broker options")?;
+        let (client, mut eventloop) = rumqttc::AsyncClient::new(options, 16);
+        client
+            .subscribe(&topic, rumqttc::QoS::AtMostOnce)
+            .await
+            .context("Failed to subscribe test MQTT receiver")?;
+
+        let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
+        let (payload_tx, payload_rx) = tokio::sync::oneshot::channel();
+        let eventloop_task = tokio::spawn(async move {
+            let mut subscribed_tx = Some(subscribed_tx);
+            loop {
+                match eventloop.poll().await? {
+                    rumqttc::Event::Incoming(rumqttc::Packet::SubAck(_)) => {
+                        if let Some(subscribed_tx) = subscribed_tx.take() {
+                            let _ = subscribed_tx.send(());
+                        }
+                    }
+                    rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish)) => {
+                        let _ = payload_tx.send(publish.payload.to_vec());
+                        return Ok::<(), rumqttc::ConnectionError>(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), subscribed_rx)
+            .await
+            .context("Timed out waiting for MQTT subscription")?
+            .context("MQTT receiver task stopped before subscribing")?;
+
+        let config = TeamSystemConfig {
+            backend: TransportBackend::Mqtt,
+            mqtt: MqttConfig {
+                broker_url,
+                qos: 1,
+                topics: MqttTopics {
+                    publish: topic,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let core_system = system(config);
+        let message = core_system
+            .publish_async("integration", "payload", None)
+            .await?;
+        let payload = tokio::time::timeout(Duration::from_secs(5), payload_rx)
+            .await
+            .context("Timed out waiting for MQTT team message")?
+            .context("MQTT receiver stopped before receiving the team message")?;
+        eventloop_task
+            .await
+            .context("MQTT receiver task panicked")?
+            .context("MQTT receiver event loop failed")?;
+        let received: TeamMessage =
+            serde_json::from_slice(&payload).context("Invalid MQTT team message JSON")?;
+        assert_eq!(received.id, message.id);
+        assert_eq!(received.payload_toon, "payload");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local NATS broker; run just test-teams-brokers"]
+    async fn nats_broker_integration_publishes_team_messages() -> Result<()> {
+        let server_url = std::env::var("S15_NATS_SERVER_URL")
+            .context("S15_NATS_SERVER_URL must be set by just test-teams-brokers")?;
+        let subject_prefix = format!(
+            "s15.integration.{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let client = async_nats::connect(&server_url)
+            .await
+            .context("Failed to connect test NATS receiver")?;
+        let mut subscriber = client
+            .subscribe(format!("{subject_prefix}.messages"))
+            .await
+            .context("Failed to subscribe test NATS receiver")?;
+        client
+            .flush()
+            .await
+            .context("Failed to flush NATS subscription")?;
+
+        let config = TeamSystemConfig {
+            backend: TransportBackend::Nats,
+            nats: NatsConfig {
+                servers: vec![server_url],
+                subject_prefix: subject_prefix.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let core_system = system(config);
+        let message = core_system
+            .publish_async("integration", "payload", None)
+            .await?;
+        let received = tokio::time::timeout(Duration::from_secs(5), subscriber.next())
+            .await
+            .context("Timed out waiting for NATS team message")?
+            .context("NATS subscription ended before receiving the team message")?;
+        let received: TeamMessage =
+            serde_json::from_slice(&received.payload).context("Invalid NATS team message JSON")?;
+        assert_eq!(received.id, message.id);
+        assert_eq!(received.payload_toon, "payload");
+
+        let jetstream_config = TeamSystemConfig {
+            backend: TransportBackend::Nats,
+            nats: NatsConfig {
+                servers: vec![std::env::var("S15_NATS_SERVER_URL")?],
+                subject_prefix,
+                jetstream: NatsJetStreamConfig {
+                    enabled: true,
+                    stream: format!(
+                        "S15_{}",
+                        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let jetstream_message = system(jetstream_config)
+            .publish_async("integration", "jetstream-payload", None)
+            .await?;
+        let received = tokio::time::timeout(Duration::from_secs(5), subscriber.next())
+            .await
+            .context("Timed out waiting for JetStream team message")?
+            .context("NATS subscription ended before receiving the JetStream message")?;
+        let received: TeamMessage = serde_json::from_slice(&received.payload)
+            .context("Invalid NATS JetStream team message JSON")?;
+        assert_eq!(received.id, jetstream_message.id);
+        assert_eq!(received.payload_toon, "jetstream-payload");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a2a_mock_agent_card_discovers_peer_and_receives_trace_linked_task() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || -> Result<String> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut post_body = None;
+            for _ in 0..2 {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                bail!("Timed out waiting for mock A2A request");
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                let (request_line, headers, body) = read_mock_http_request(&stream)?;
+                let response_body = if request_line.starts_with("GET ") {
+                    serde_json::json!({
+                        "name": "mock-agent",
+                        "url": format!("http://{address}/a2a")
+                    })
+                    .to_string()
+                } else {
+                    if !request_line.starts_with("POST ") {
+                        bail!("Unexpected mock A2A request: {request_line}");
+                    }
+                    if !headers
+                        .iter()
+                        .any(|header| header.to_ascii_lowercase().starts_with("traceparent:"))
+                    {
+                        bail!("A2A task request did not propagate traceparent");
+                    }
+                    post_body = Some(body);
+                    "{\"accepted\":true}".to_owned()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )?;
+                stream.flush()?;
+            }
+            post_body.context("Mock A2A peer did not receive a task request")
+        });
+
+        let config = TeamSystemConfig {
+            backend: TransportBackend::A2a,
+            a2a: A2aConfig {
+                timeout_ms: 2500,
+                peers: vec![A2aPeer {
+                    name: "mock-agent".to_owned(),
+                    url: format!("http://{address}/configured-endpoint"),
+                    role: "worker".to_owned(),
+                    discovery_url: Some(format!("http://{address}/.well-known/agent-card.json")),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let system = system(config);
+        let publish_result = system
+            .publish_async(
+                "task",
+                "task[1]{id}:\"mock-a2a\"",
+                Some("mock-agent".to_owned()),
+            )
+            .await;
+        let body = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("Mock A2A server thread panicked"))??;
+        let message: TeamMessage =
+            serde_json::from_str(&body).context("Invalid task JSON received by mock A2A peer")?;
+        publish_result?;
+        assert_eq!(message.kind, "task");
+        assert_eq!(message.payload_toon, "task[1]{id}:\"mock-a2a\"");
+        assert!(!message.trace_id.is_empty());
+        Ok(())
+    }
+
+    fn read_mock_http_request(stream: &TcpStream) -> Result<(String, Vec<String>, String)> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut headers = Vec::new();
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some(value) = line
+                .strip_prefix("Content-Length:")
+                .or_else(|| line.strip_prefix("content-length:"))
+            {
+                content_length = value.trim().parse::<usize>()?;
+            }
+            headers.push(line.trim().to_owned());
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body)?;
+        Ok((
+            request_line.trim().to_owned(),
+            headers,
+            String::from_utf8(body).context("Mock A2A request body was not UTF-8")?,
+        ))
     }
 }

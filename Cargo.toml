@@ -12,6 +12,7 @@ edition = "2024"
 [workspace.dependencies]
 anyhow = "1.0.104"
 async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion", "rustls-no-provider"] }
+async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "ring"] }
 async-trait = "0.1.92"
 chrono = "0.4.45"
 clap = { version = "4.3.14", features = ["derive"] }
@@ -19,6 +20,7 @@ cron = "0.17.0"
 derive_builder = "0.20.2"
 dotenvy = "0.15.7"
 fs4 = "1.1.0"
+futures-util = "0.3.31"
 inquire = "0.9.4"
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "tls-ring", "trace"] }
@@ -28,6 +30,7 @@ quote = "1.0.47"
 regex = "1.13.1"
 ron = "0.12.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "charset", "http2"] }
+rumqttc = { version = "0.25.1", default-features = false, features = ["url", "use-rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.2.3"
 serde = "1.0.229"
@@ -37,7 +40,7 @@ strum = "0.28.0"
 strum_macros = "0.28.0"
 syn = { version = "3.0.9", features = ["full"] }
 tera = "2.4.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "rt", "time", "fs", "process"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "rt", "time", "fs", "process", "sync"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = "0.3.23"

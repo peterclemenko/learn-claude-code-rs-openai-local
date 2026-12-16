@@ -67,7 +67,8 @@ Code hooks and Rust callers can use typed functions on `TeamMessageSystem`:
 - `register_a2a_peer(peer, source)` validates and registers an `A2aPeer`.
 - `transport_status()` returns the backend, team identity, role, queue depth,
   peer count, and last switch source.
-- `publish(...)` publishes a TOON payload with trace/correlation IDs.
+- `publish(...)` queues a TOON payload with trace/correlation IDs;
+  `publish_async(...)` also sends it through the selected external transport.
 - `drain_for_turn(limit)` removes at most the configured bounded turn amount.
 - `render_drain_toon(...)` emits a bounded TOON table for system context.
 
@@ -75,13 +76,27 @@ These functions are permission-aware. They check
 `team_transport_switch`, `team_transport_update`, and
 `team_a2a_register` through `PermissionManager`.
 
+## Testing
+
+`just test-teams` exercises the in-memory `naive` path, RON validation, hooks,
+permissions, bounded TOON injection, and A2A using an in-process mock peer and
+Agent Card server. `just test-teams-brokers` starts temporary local
+`mosquitto` and `nats-server` instances for MQTT and NATS integration tests;
+processes and temporary state are cleaned up even on failure.
+`just test-teams-otel` runs team, hook, and permission span/trace-propagation
+tests.
+
 ## Transport behavior
 
 `naive` is local, brokerless, and uses a bounded in-memory inbox. `mqtt`
-uses the configured broker/topic/QoS/TLS settings. `nats` uses the configured
-servers, subject prefix, headers, and optional JetStream stream/consumer.
-`a2a` uses peer URLs and optional Agent Card discovery, timeout, and role
-mappings. External requests retain team message trace IDs and correlation IDs.
+publishes JSON team messages using the configured broker, topic, and QoS;
+`mqtts:` URLs or `tls.enabled` use rustls system roots. Custom MQTT certificate
+file paths currently fail explicitly. `nats` publishes to
+`{subject_prefix}.messages` with configured headers; optional JetStream creates
+or opens the configured stream and waits for its acknowledgement. `a2a` uses
+peer URLs and, when enabled, resolves the task endpoint from the Agent Card's
+`url` field. External messages retain team message trace IDs and correlation
+IDs.
 
 Before every non-naive switch, the complete candidate config is validated.
 Switch failures keep the system usable and fall back to `naive`. Invalid

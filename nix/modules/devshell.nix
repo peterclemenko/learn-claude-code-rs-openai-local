@@ -23,8 +23,9 @@
           just
           nixd # Nix language server
           bacon
+          mosquitto
+          nats-server
           pkg-config
-          openssl
           cacert
         ];
 
