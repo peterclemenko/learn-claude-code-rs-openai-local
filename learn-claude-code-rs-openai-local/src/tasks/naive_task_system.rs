@@ -120,6 +120,17 @@ impl TaskBackend for NaiveTaskSystem {
             blocked_by: input.blocked_by,
             blocks: Vec::new(),
             owner: normalize_optional(input.owner),
+            claimed_at: None,
+            lease_expires_at: None,
+            claim_source: None,
+            claim_role: None,
+            required_role: normalize_optional(input.required_role),
+            attempt_count: 0,
+            max_attempts: if input.max_attempts == 0 {
+                3
+            } else {
+                input.max_attempts
+            },
             priority: input.priority,
             tags: input.tags,
             metadata: input.metadata,
@@ -177,6 +188,27 @@ impl TaskBackend for NaiveTaskSystem {
         }
         if let Some(owner) = update.owner {
             task.owner = normalize_optional(owner);
+        }
+        if let Some(claimed_at) = update.claimed_at {
+            task.claimed_at = claimed_at;
+        }
+        if let Some(lease_expires_at) = update.lease_expires_at {
+            task.lease_expires_at = lease_expires_at;
+        }
+        if let Some(attempt_count) = update.attempt_count {
+            task.attempt_count = attempt_count;
+        }
+        if let Some(max_attempts) = update.max_attempts {
+            task.max_attempts = max_attempts;
+        }
+        if let Some(claim_source) = update.claim_source {
+            task.claim_source = claim_source;
+        }
+        if let Some(claim_role) = update.claim_role {
+            task.claim_role = claim_role;
+        }
+        if let Some(required_role) = update.required_role {
+            task.required_role = required_role;
         }
         if let Some(priority) = update.priority {
             task.priority = priority;
@@ -281,6 +313,101 @@ impl TaskBackend for NaiveTaskSystem {
         Ok(true)
     }
 
+    #[instrument(
+        name = "task.naive.claim",
+        skip(self, id, agent_id, role, claim_source)
+    )]
+    async fn claim_task(
+        &self,
+        id: &str,
+        agent_id: &str,
+        role: &str,
+        claim_source: &str,
+    ) -> TaskResult<Option<TaskItem>> {
+        let mut records = self.records.lock().await;
+        let Some(index) = records.iter().position(|task| task.id == id) else {
+            return Ok(None);
+        };
+        let task = &mut records[index];
+        if task.status != TaskStatus::Pending
+            || !task.blocked_by.is_empty()
+            || task.owner.is_some()
+            || task
+                .required_role
+                .as_deref()
+                .is_some_and(|required| required != role)
+        {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let lease = Utc::now() + chrono::Duration::seconds(300);
+        let lease_expires = lease.to_rfc3339_opts(SecondsFormat::Millis, true);
+        task.owner = Some(agent_id.to_owned());
+        task.claimed_at = Some(now.clone());
+        task.lease_expires_at = Some(lease_expires);
+        task.claim_source = Some(claim_source.to_owned());
+        task.claim_role = Some(role.to_owned());
+        task.attempt_count = task.attempt_count.saturating_add(1);
+        task.updated_at = now;
+        let claimed = task.clone();
+        let updated = records.clone();
+        self.persist(&updated).await?;
+        Ok(Some(claimed))
+    }
+
+    #[instrument(name = "task.naive.auto_claim", skip(self, agent_id, role))]
+    async fn auto_claim_task(&self, agent_id: &str, role: &str) -> TaskResult<Option<TaskItem>> {
+        let mut records = self.records.lock().await;
+        let Some(index) = records.iter().position(|task| {
+            let lease_expired = task
+                .lease_expires_at
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|expires| expires <= Utc::now().fixed_offset());
+            task.status == TaskStatus::Pending
+                && task.blocked_by.is_empty()
+                && task
+                    .required_role
+                    .as_deref()
+                    .is_none_or(|required| required == role)
+                && (task.owner.is_none() || lease_expired)
+                && !matches!(task.status, TaskStatus::Failed | TaskStatus::Quarantined)
+        }) else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let lease = Utc::now() + chrono::Duration::seconds(300);
+        let task = &mut records[index];
+        let next_attempt = task.attempt_count.saturating_add(1);
+        let max_attempts = if task.max_attempts == 0 {
+            3
+        } else {
+            task.max_attempts
+        };
+        if next_attempt >= max_attempts && task.owner.is_some() {
+            task.status = TaskStatus::Quarantined;
+            task.owner = None;
+            task.lease_expires_at = None;
+            task.attempt_count = next_attempt;
+            task.updated_at = now;
+            let quarantined = task.clone();
+            let updated = records.clone();
+            self.persist(&updated).await?;
+            return Ok(Some(quarantined));
+        }
+        task.owner = Some(agent_id.to_owned());
+        task.claimed_at = Some(now.clone());
+        task.lease_expires_at = Some(lease.to_rfc3339_opts(SecondsFormat::Millis, true));
+        task.claim_source = Some("auto".to_owned());
+        task.claim_role = Some(role.to_owned());
+        task.attempt_count = next_attempt;
+        task.updated_at = now;
+        let claimed = task.clone();
+        let updated = records.clone();
+        self.persist(&updated).await?;
+        Ok(Some(claimed))
+    }
+
     #[instrument(name = "task.naive.list", skip(self, filter))]
     async fn list_tasks(&self, filter: TaskFilter) -> TaskResult<Vec<TaskItem>> {
         if filter
@@ -357,6 +484,17 @@ impl TaskBackend for NoopTaskBackend {
             blocked_by: Vec::new(),
             blocks: Vec::new(),
             owner: input.owner,
+            claimed_at: None,
+            lease_expires_at: None,
+            claim_source: None,
+            claim_role: None,
+            required_role: input.required_role,
+            attempt_count: 0,
+            max_attempts: if input.max_attempts == 0 {
+                3
+            } else {
+                input.max_attempts
+            },
             priority: input.priority,
             tags: input.tags,
             metadata: input.metadata,

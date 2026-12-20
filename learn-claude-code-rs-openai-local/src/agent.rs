@@ -89,6 +89,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) prompts: Arc<PromptManager>,
     pub(crate) cron: Arc<CronScheduler>,
     pub(crate) teams: Arc<TeamMessageSystem>,
+    pub(crate) workers: Arc<crate::teams::worker::AutonomousWorkerManager>,
 }
 
 pub struct Agent {
@@ -237,6 +238,15 @@ impl Agent {
             Arc::clone(&hooks),
             Arc::clone(&permissions),
         )?);
+        let worker_config = teams.autonomous_config();
+        let workers = Arc::new(crate::teams::worker::AutonomousWorkerManager::new(
+            worker_config,
+            teams.transport_status()?.team_id,
+            Arc::clone(&teams),
+            Arc::clone(&tasks),
+            Arc::clone(&hooks),
+            Arc::clone(&permissions),
+        )?);
         if cron.is_enabled() {
             let _scheduler_task = cron.start();
         }
@@ -255,6 +265,7 @@ impl Agent {
             prompts: Arc::clone(&prompts),
             cron,
             teams,
+            workers,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -338,6 +349,12 @@ impl Agent {
                 "get_cron" => {
                     tools.register(crate::tools::GetCronTool::new(Arc::clone(&runtime.cron)))
                 }
+                "idle" => tools.register(crate::tools::IdleWorkerTool::new(Arc::clone(
+                    &runtime.workers,
+                ))),
+                "claim_task" => tools.register(crate::tools::ClaimTaskTool::new(Arc::clone(
+                    &runtime.workers,
+                ))),
                 "delegate_task" => {
                     warn!(
                         agent = %config.name,

@@ -141,6 +141,8 @@ fn default_agent_tools() -> Vec<String> {
         "manage_cron",
         "list_cron",
         "get_cron",
+        "idle",
+        "claim_task",
         "select_system_prompt",
     ]
     .into_iter()
@@ -278,6 +280,8 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
                 | "manage_cron"
                 | "list_cron"
                 | "get_cron"
+                | "idle"
+                | "claim_task"
                 | "select_system_prompt"
         ) {
             bail!("{owner} declares unknown tool '{tool}'");

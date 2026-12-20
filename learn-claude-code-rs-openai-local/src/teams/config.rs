@@ -227,6 +227,79 @@ fn default_a2a_timeout_ms() -> u64 {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct AutonomousConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_idle_poll_interval_ms")]
+    pub idle_poll_interval_ms: u64,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_claim_enabled: bool,
+    #[serde(default = "default_max_workers")]
+    pub max_workers: usize,
+    #[serde(default = "default_shutdown_grace_secs")]
+    pub shutdown_grace_secs: u64,
+    #[serde(default = "default_min_wake_backoff_ms")]
+    pub min_wake_backoff_ms: u64,
+    #[serde(default = "default_task_lease_secs")]
+    pub task_lease_secs: u64,
+    #[serde(default = "default_max_task_attempts")]
+    pub max_task_attempts: u32,
+    #[serde(default = "default_max_wakes")]
+    pub max_wakes: u32,
+    #[serde(default = "default_max_consecutive_errors")]
+    pub max_consecutive_errors: u32,
+}
+
+impl Default for AutonomousConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_poll_interval_ms: default_idle_poll_interval_ms(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            auto_claim_enabled: true,
+            max_workers: default_max_workers(),
+            shutdown_grace_secs: default_shutdown_grace_secs(),
+            min_wake_backoff_ms: default_min_wake_backoff_ms(),
+            task_lease_secs: default_task_lease_secs(),
+            max_task_attempts: default_max_task_attempts(),
+            max_wakes: default_max_wakes(),
+            max_consecutive_errors: default_max_consecutive_errors(),
+        }
+    }
+}
+
+fn default_idle_poll_interval_ms() -> u64 {
+    500
+}
+fn default_idle_timeout_secs() -> u64 {
+    300
+}
+fn default_max_workers() -> usize {
+    8
+}
+fn default_shutdown_grace_secs() -> u64 {
+    10
+}
+fn default_min_wake_backoff_ms() -> u64 {
+    250
+}
+fn default_task_lease_secs() -> u64 {
+    300
+}
+fn default_max_task_attempts() -> u32 {
+    3
+}
+fn default_max_wakes() -> u32 {
+    100
+}
+fn default_max_consecutive_errors() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TeamSystemConfig {
     #[serde(default)]
     pub backend: TransportBackend,
@@ -244,6 +317,8 @@ pub struct TeamSystemConfig {
     pub nats: NatsConfig,
     #[serde(default)]
     pub a2a: A2aConfig,
+    #[serde(default)]
+    pub autonomous: AutonomousConfig,
 }
 
 impl Default for TeamSystemConfig {
@@ -257,6 +332,7 @@ impl Default for TeamSystemConfig {
             mqtt: MqttConfig::default(),
             nats: NatsConfig::default(),
             a2a: A2aConfig::default(),
+            autonomous: AutonomousConfig::default(),
         }
     }
 }
@@ -328,6 +404,37 @@ impl TeamSystemConfig {
         }
         for peer in &self.a2a.peers {
             validate_a2a_peer(peer)?;
+        }
+        if self.autonomous.idle_poll_interval_ms == 0
+            || self.autonomous.idle_poll_interval_ms > 60_000
+        {
+            bail!("idle_poll_interval_ms must be between 1 and 60000");
+        }
+        if self.autonomous.idle_timeout_secs == 0 || self.autonomous.idle_timeout_secs > 86_400 {
+            bail!("idle_timeout_secs must be between 1 and 86400");
+        }
+        if self.autonomous.max_workers == 0 || self.autonomous.max_workers > 256 {
+            bail!("max_workers must be between 1 and 256");
+        }
+        if self.autonomous.shutdown_grace_secs > 300 {
+            bail!("shutdown_grace_secs must be at most 300");
+        }
+        if self.autonomous.min_wake_backoff_ms > 60_000 {
+            bail!("min_wake_backoff_ms must be at most 60000");
+        }
+        if self.autonomous.task_lease_secs == 0 || self.autonomous.task_lease_secs > 86_400 {
+            bail!("task_lease_secs must be between 1 and 86400");
+        }
+        if self.autonomous.max_task_attempts == 0 || self.autonomous.max_task_attempts > 100 {
+            bail!("max_task_attempts must be between 1 and 100");
+        }
+        if self.autonomous.max_wakes == 0 || self.autonomous.max_wakes > 10_000 {
+            bail!("max_wakes must be between 1 and 10000");
+        }
+        if self.autonomous.max_consecutive_errors == 0
+            || self.autonomous.max_consecutive_errors > 10_000
+        {
+            bail!("max_consecutive_errors must be between 1 and 10000");
         }
         Ok(())
     }

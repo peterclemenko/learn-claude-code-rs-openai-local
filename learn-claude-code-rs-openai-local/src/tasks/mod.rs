@@ -36,6 +36,8 @@ pub enum TaskStatus {
     Completed,
     Blocked,
     Cancelled,
+    Failed,
+    Quarantined,
 }
 
 impl TaskStatus {
@@ -46,6 +48,8 @@ impl TaskStatus {
             Self::Completed => "Completed",
             Self::Blocked => "Blocked",
             Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+            Self::Quarantined => "Quarantined",
         }
     }
 }
@@ -66,6 +70,8 @@ impl FromStr for TaskStatus {
             "completed" => Ok(Self::Completed),
             "blocked" => Ok(Self::Blocked),
             "cancelled" | "canceled" => Ok(Self::Cancelled),
+            "failed" => Ok(Self::Failed),
+            "quarantined" => Ok(Self::Quarantined),
             _ => bail!("Unknown task status '{status}'"),
         }
     }
@@ -83,6 +89,20 @@ pub struct TaskRecord {
     pub blocks: Vec<String>,
     #[serde(default)]
     pub owner: Option<String>,
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<String>,
+    #[serde(default)]
+    pub claim_source: Option<String>,
+    #[serde(default)]
+    pub claim_role: Option<String>,
+    #[serde(default)]
+    pub required_role: Option<String>,
+    #[serde(default)]
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub attempt_count: u32,
     #[serde(default)]
     pub priority: Option<i32>,
     #[serde(default)]
@@ -132,6 +152,10 @@ pub struct TaskCreateInput {
     #[serde(default)]
     pub owner: Option<String>,
     #[serde(default)]
+    pub required_role: Option<String>,
+    #[serde(default)]
+    pub max_attempts: u32,
+    #[serde(default)]
     pub blocked_by: Vec<String>,
     #[serde(default)]
     pub priority: Option<i32>,
@@ -151,6 +175,20 @@ pub struct TaskUpdateInput {
     pub status: Option<TaskStatus>,
     #[serde(default)]
     pub owner: Option<Option<String>>,
+    #[serde(default)]
+    pub claimed_at: Option<Option<String>>,
+    #[serde(default)]
+    pub claim_source: Option<Option<String>>,
+    #[serde(default)]
+    pub claim_role: Option<Option<String>>,
+    #[serde(default)]
+    pub required_role: Option<Option<String>>,
+    #[serde(default)]
+    pub lease_expires_at: Option<Option<String>>,
+    #[serde(default)]
+    pub attempt_count: Option<u32>,
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
     #[serde(default)]
     pub blocked_by: Option<Vec<String>>,
     #[serde(default)]
@@ -173,6 +211,116 @@ pub trait TaskBackend: Send + Sync {
     async fn delete_task(&self, id: &str) -> TaskResult<bool>;
     async fn list_tasks(&self, filter: TaskFilter) -> TaskResult<Vec<TaskItem>>;
 
+    async fn renew_task_lease(
+        &self,
+        id: &str,
+        owner: &str,
+        lease_secs: u64,
+    ) -> TaskResult<Option<TaskItem>> {
+        let Some(mut task) = self.get_task(id).await? else {
+            return Ok(None);
+        };
+        if task.owner.as_deref() != Some(owner) {
+            return Ok(None);
+        }
+        let expires = chrono::Utc::now()
+            + chrono::Duration::seconds(lease_secs.try_into().unwrap_or(i64::MAX));
+        task.lease_expires_at = Some(expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        Ok(Some(
+            self.update_task(
+                id,
+                TaskUpdateInput {
+                    lease_expires_at: Some(Some(task.lease_expires_at.clone().unwrap())),
+                    ..Default::default()
+                },
+            )
+            .await?,
+        ))
+    }
+
+    async fn quarantine_task(&self, id: &str) -> TaskResult<Option<TaskItem>> {
+        let Some(_task) = self.get_task(id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.update_task(
+                id,
+                TaskUpdateInput {
+                    status: Some(TaskStatus::Quarantined),
+                    owner: Some(None),
+                    lease_expires_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await?,
+        ))
+    }
+
+    async fn claim_task(
+        &self,
+        id: &str,
+        agent_id: &str,
+        role: &str,
+        claim_source: &str,
+    ) -> TaskResult<Option<TaskItem>> {
+        let Some(task) = self.get_task(id).await? else {
+            return Ok(None);
+        };
+        if task.status != TaskStatus::Pending
+            || !task.blocked_by.is_empty()
+            || task.owner.is_some()
+            || task
+                .required_role
+                .as_deref()
+                .is_some_and(|required| required != role)
+        {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(Some(
+            self.update_task(
+                id,
+                TaskUpdateInput {
+                    owner: Some(Some(agent_id.to_owned())),
+                    claimed_at: Some(Some(now)),
+                    claim_source: Some(Some(claim_source.to_owned())),
+                    claim_role: Some(Some(role.to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await?,
+        ))
+    }
+
+    async fn auto_claim_task(&self, agent_id: &str, role: &str) -> TaskResult<Option<TaskItem>> {
+        let ready = self
+            .list_tasks(TaskFilter {
+                status: Some(TaskStatus::Pending),
+                ready_only: true,
+                limit: Some(self.max_list_limit()),
+                ..Default::default()
+            })
+            .await?;
+        for task in ready {
+            let lease_expired = task
+                .lease_expires_at
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|expires| expires <= chrono::Utc::now().fixed_offset());
+            if (task.owner.is_none() || lease_expired)
+                && task
+                    .required_role
+                    .as_deref()
+                    .is_none_or(|required| required == role)
+            {
+                if let Some(claimed) = self.claim_task(&task.id, agent_id, role, "auto").await? {
+                    return Ok(Some(claimed));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn format_for_context(&self, tasks: &[TaskItem]) -> TaskResult<String> {
         Ok(format_tasks_as_toon(tasks))
     }
@@ -181,7 +329,7 @@ pub trait TaskBackend: Send + Sync {
 }
 
 pub fn format_tasks_as_toon(tasks: &[TaskItem]) -> String {
-    let columns = "id,subject,description,status,owner,blocked_by,blocks,priority,tags,metadata,created_at,updated_at";
+    let columns = "id,subject,description,status,owner,claimed_at,lease_expires_at,claim_source,claim_role,required_role,attempt_count,max_attempts,blocked_by,blocks,priority,tags,metadata,created_at,updated_at";
     let header = format!("tasks[{}]{{{columns}}}:", tasks.len());
     if tasks.is_empty() {
         return header;
@@ -195,6 +343,13 @@ pub fn format_tasks_as_toon(tasks: &[TaskItem]) -> String {
                 task.description.clone(),
                 task.status.to_string(),
                 task.owner.clone().unwrap_or_default(),
+                task.claimed_at.clone().unwrap_or_default(),
+                task.lease_expires_at.clone().unwrap_or_default(),
+                task.claim_source.clone().unwrap_or_default(),
+                task.claim_role.clone().unwrap_or_default(),
+                task.required_role.clone().unwrap_or_default(),
+                task.attempt_count.to_string(),
+                task.max_attempts.to_string(),
                 task.blocked_by.join(";"),
                 task.blocks.join(";"),
                 task.priority
@@ -592,6 +747,50 @@ impl TaskBackend for HookedTaskBackend {
         result
     }
 
+    async fn claim_task(
+        &self,
+        id: &str,
+        agent_id: &str,
+        role: &str,
+        claim_source: &str,
+    ) -> TaskResult<Option<TaskItem>> {
+        let result = self
+            .inner
+            .claim_task(id, agent_id, role, claim_source)
+            .await;
+        match &result {
+            Ok(Some(task)) => {
+                self.dispatch_task_event(HookEvent::TaskUpdated, "task_claim", task)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(failure) => self.dispatch_error("task_claim", id, failure).await,
+        }
+        result
+    }
+
+    async fn auto_claim_task(&self, agent_id: &str, role: &str) -> TaskResult<Option<TaskItem>> {
+        let result = self.inner.auto_claim_task(agent_id, role).await;
+        match &result {
+            Ok(Some(task)) => {
+                if task.status == TaskStatus::Quarantined {
+                    self.dispatch_task_event(
+                        HookEvent::WorkerTaskQuarantined,
+                        "task_auto_claim",
+                        task,
+                    )
+                    .await;
+                } else {
+                    self.dispatch_task_event(HookEvent::TaskUpdated, "task_auto_claim", task)
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(failure) => self.dispatch_error("task_auto_claim", "", failure).await,
+        }
+        result
+    }
+
     async fn format_for_context(&self, tasks: &[TaskItem]) -> TaskResult<String> {
         let result = self.inner.format_for_context(tasks).await;
         if let Err(failure) = &result {
@@ -715,6 +914,47 @@ impl TaskBackend for ObservedTaskBackend {
         let result = self.inner.list_tasks(filter).await;
         match &result {
             Ok(tasks) => record_operation(started_at, tasks.len(), None, None, None),
+            Err(error) => record_operation(started_at, 0, None, None, Some(error)),
+        }
+        result
+    }
+
+    async fn claim_task(
+        &self,
+        id: &str,
+        agent_id: &str,
+        role: &str,
+        claim_source: &str,
+    ) -> TaskResult<Option<TaskItem>> {
+        let started_at = Instant::now();
+        let result = self
+            .inner
+            .claim_task(id, agent_id, role, claim_source)
+            .await;
+        match &result {
+            Ok(task) => record_operation(
+                started_at,
+                usize::from(task.is_some()),
+                Some(id),
+                task.as_ref().map(|task| task.status),
+                None,
+            ),
+            Err(error) => record_operation(started_at, 0, Some(id), None, Some(error)),
+        }
+        result
+    }
+
+    async fn auto_claim_task(&self, agent_id: &str, role: &str) -> TaskResult<Option<TaskItem>> {
+        let started_at = Instant::now();
+        let result = self.inner.auto_claim_task(agent_id, role).await;
+        match &result {
+            Ok(task) => record_operation(
+                started_at,
+                usize::from(task.is_some()),
+                task.as_ref().map(|task| task.id.as_str()),
+                task.as_ref().map(|task| task.status),
+                None,
+            ),
             Err(error) => record_operation(started_at, 0, None, None, Some(error)),
         }
         result

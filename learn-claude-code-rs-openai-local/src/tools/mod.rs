@@ -35,6 +35,8 @@ pub use system_prompt::SelectSystemPromptTool;
 pub use task_inspection::TaskInspectionTool;
 pub use tasks::TaskManagementTool;
 pub use todo::TodoTool;
+mod autonomous;
+pub(crate) use autonomous::{ClaimTaskTool, IdleWorkerTool};
 
 #[async_trait]
 pub trait ToonTool: Send + Sync {

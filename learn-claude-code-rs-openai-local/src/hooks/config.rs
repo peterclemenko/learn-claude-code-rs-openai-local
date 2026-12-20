@@ -42,6 +42,19 @@ pub(crate) enum HookEvent {
     TeamMessagePublished,
     TeamInboxDrained,
     TeamInboxError,
+    WorkerStarted,
+    WorkerWorking,
+    WorkerIdle,
+    WorkerShutdown,
+    WorkerInboxWoken,
+    WorkerTaskClaimed,
+    WorkerIdleTimeout,
+    WorkerStopRequested,
+    WorkerCleanupCompleted,
+    WorkerError,
+    WorkerTaskReclaimed,
+    WorkerTaskQuarantined,
+    WorkerCircuitBreaker,
 }
 
 impl HookEvent {
@@ -84,6 +97,19 @@ impl HookEvent {
             Self::TeamMessagePublished => "TeamMessagePublished",
             Self::TeamInboxDrained => "TeamInboxDrained",
             Self::TeamInboxError => "TeamInboxError",
+            Self::WorkerStarted => "WorkerStarted",
+            Self::WorkerWorking => "WorkerWorking",
+            Self::WorkerIdle => "WorkerIdle",
+            Self::WorkerShutdown => "WorkerShutdown",
+            Self::WorkerInboxWoken => "WorkerInboxWoken",
+            Self::WorkerTaskClaimed => "WorkerTaskClaimed",
+            Self::WorkerIdleTimeout => "WorkerIdleTimeout",
+            Self::WorkerStopRequested => "WorkerStopRequested",
+            Self::WorkerCleanupCompleted => "WorkerCleanupCompleted",
+            Self::WorkerError => "WorkerError",
+            Self::WorkerTaskReclaimed => "WorkerTaskReclaimed",
+            Self::WorkerTaskQuarantined => "WorkerTaskQuarantined",
+            Self::WorkerCircuitBreaker => "WorkerCircuitBreaker",
         }
     }
 }

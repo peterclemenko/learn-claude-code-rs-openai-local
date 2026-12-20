@@ -34,4 +34,17 @@
         timeout_ms: 5000,
         role_mappings: {},
     ),
+    autonomous: (
+        enabled: true,
+        idle_poll_interval_ms: 500,
+        idle_timeout_secs: 300,
+        auto_claim_enabled: true,
+        max_workers: 8,
+        shutdown_grace_secs: 10,
+        min_wake_backoff_ms: 250,
+        task_lease_secs: 300,
+        max_task_attempts: 3,
+        max_wakes: 100,
+        max_consecutive_errors: 5,
+    ),
 )

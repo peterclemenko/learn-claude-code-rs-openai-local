@@ -1,9 +1,10 @@
 mod config;
 
 pub use config::{
-    A2aConfig, A2aPeer, MqttConfig, MqttTlsConfig, MqttTopics, NatsConfig, NatsJetStreamConfig,
-    TeamSystemConfig, TransportBackend,
+    A2aConfig, A2aPeer, AutonomousConfig, MqttConfig, MqttTlsConfig, MqttTopics, NatsConfig,
+    NatsJetStreamConfig, TeamSystemConfig, TransportBackend,
 };
+pub mod worker;
 
 pub type TeamsConfig = TeamSystemConfig;
 pub type TransportPatch = TransportConfigPatch;
@@ -22,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tracing::instrument;
 
 use crate::{
@@ -68,6 +70,8 @@ pub struct TeamMessage {
     pub id: String,
     pub kind: String,
     pub team_id: String,
+    #[serde(default)]
+    pub sender_id: String,
     pub sender_role: String,
     pub recipient: Option<String>,
     pub payload_toon: String,
@@ -107,9 +111,26 @@ pub struct TeamMessageSystem {
     permissions: Arc<Mutex<PermissionManager>>,
     reentry_guard: AtomicBool,
     message_sequence: AtomicU64,
+    inbox_changed: Notify,
 }
 
 impl TeamMessageSystem {
+    pub fn inbox_notifier(&self) -> &Notify {
+        &self.inbox_changed
+    }
+
+    pub fn turn_inbox_limit(&self) -> usize {
+        self.lock_state()
+            .map(|state| state.config.turn_inbox_limit)
+            .unwrap_or(16)
+    }
+
+    pub fn autonomous_config(&self) -> AutonomousConfig {
+        self.lock_state()
+            .map(|state| state.config.autonomous.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn load_or_default(
         path: impl AsRef<std::path::Path>,
         hooks: Arc<HookDispatcher>,
@@ -126,6 +147,7 @@ impl TeamMessageSystem {
             permissions,
             reentry_guard: AtomicBool::new(false),
             message_sequence: AtomicU64::new(0),
+            inbox_changed: Notify::new(),
         })
     }
 
@@ -146,6 +168,7 @@ impl TeamMessageSystem {
             permissions,
             reentry_guard: AtomicBool::new(false),
             message_sequence: AtomicU64::new(0),
+            inbox_changed: Notify::new(),
         })
     }
 
@@ -404,6 +427,16 @@ impl TeamMessageSystem {
         payload_toon: impl AsRef<str>,
         recipient: Option<String>,
     ) -> Result<TeamMessage> {
+        self.publish_from(kind, payload_toon, recipient, None)
+    }
+
+    pub fn publish_from(
+        &self,
+        kind: impl AsRef<str>,
+        payload_toon: impl AsRef<str>,
+        recipient: Option<String>,
+        sender_id: Option<String>,
+    ) -> Result<TeamMessage> {
         let started = Instant::now();
         let kind = kind.as_ref();
         let payload_toon = payload_toon.as_ref();
@@ -422,6 +455,7 @@ impl TeamMessageSystem {
             ),
             kind: kind.to_owned(),
             team_id: state.config.team_id.clone(),
+            sender_id: sender_id.unwrap_or_else(|| state.config.role.clone()),
             sender_role: state.config.role.clone(),
             recipient,
             payload_toon: payload_toon.to_owned(),
@@ -435,6 +469,7 @@ impl TeamMessageSystem {
         state.inbox.push_back(message.clone());
         let queue_depth = state.inbox.len();
         drop(state);
+        self.inbox_changed.notify_one();
 
         let span = tracing::Span::current();
         span.record("team.id", message.team_id.as_str());

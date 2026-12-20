@@ -1281,6 +1281,7 @@ dependencies = [
  "syn 3.0.10",
  "tera",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

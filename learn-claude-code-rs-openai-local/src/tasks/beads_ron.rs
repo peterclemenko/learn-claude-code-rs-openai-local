@@ -65,6 +65,8 @@ impl BeadStatus {
             TaskStatus::Completed => Self::Closed,
             TaskStatus::Blocked => Self::Blocked,
             TaskStatus::Cancelled => Self::Deferred,
+            TaskStatus::Failed => Self::Deferred,
+            TaskStatus::Quarantined => Self::Deferred,
         }
     }
 
@@ -297,6 +299,17 @@ impl BeadsRonTaskSystem {
             blocked_by: Vec::new(),
             blocks: Vec::new(),
             owner: normalize_optional(input.owner),
+            claimed_at: None,
+            lease_expires_at: None,
+            claim_source: None,
+            claim_role: None,
+            required_role: normalize_optional(input.required_role),
+            attempt_count: 0,
+            max_attempts: if input.max_attempts == 0 {
+                3
+            } else {
+                input.max_attempts
+            },
             priority,
             tags: input.tags,
             metadata: input.metadata.clone(),
@@ -356,6 +369,27 @@ impl BeadsRonTaskSystem {
         }
         if let Some(owner) = update.owner {
             next.beads.get_mut(id).unwrap().task.owner = normalize_optional(owner);
+        }
+        if let Some(claimed_at) = update.claimed_at {
+            next.beads.get_mut(id).unwrap().task.claimed_at = claimed_at;
+        }
+        if let Some(lease_expires_at) = update.lease_expires_at {
+            next.beads.get_mut(id).unwrap().task.lease_expires_at = lease_expires_at;
+        }
+        if let Some(claim_source) = update.claim_source {
+            next.beads.get_mut(id).unwrap().task.claim_source = claim_source;
+        }
+        if let Some(claim_role) = update.claim_role {
+            next.beads.get_mut(id).unwrap().task.claim_role = claim_role;
+        }
+        if let Some(required_role) = update.required_role {
+            next.beads.get_mut(id).unwrap().task.required_role = required_role;
+        }
+        if let Some(attempt_count) = update.attempt_count {
+            next.beads.get_mut(id).unwrap().task.attempt_count = attempt_count;
+        }
+        if let Some(max_attempts) = update.max_attempts {
+            next.beads.get_mut(id).unwrap().task.max_attempts = max_attempts;
         }
         if let Some(priority) = update.priority {
             next.beads.get_mut(id).unwrap().task.priority =
@@ -617,6 +651,113 @@ impl TaskBackend for BeadsRonTaskSystem {
         let ready_count = self.current_ready_count().await;
         record_beads_operation(started_at, None, None, ready_count, result.as_ref().err());
         result
+    }
+
+    #[instrument(
+        name = "task.beads.claim",
+        skip(self, id, agent_id, role, claim_source)
+    )]
+    async fn claim_task(
+        &self,
+        id: &str,
+        agent_id: &str,
+        role: &str,
+        claim_source: &str,
+    ) -> TaskResult<Option<TaskItem>> {
+        let mut current = self.store.lock().await;
+        let mut next = current.clone();
+        let Some(bead) = next.beads.get_mut(id) else {
+            return Ok(None);
+        };
+        let task = &mut bead.task;
+        if task.status != TaskStatus::Pending
+            || !task.blocked_by.is_empty()
+            || task.owner.is_some()
+            || task
+                .required_role
+                .as_deref()
+                .is_some_and(|required| required != role)
+        {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let lease = Utc::now() + chrono::Duration::seconds(300);
+        task.owner = Some(agent_id.to_owned());
+        task.claimed_at = Some(now.clone());
+        task.lease_expires_at = Some(lease.to_rfc3339_opts(SecondsFormat::Millis, true));
+        task.claim_source = Some(claim_source.to_owned());
+        task.claim_role = Some(role.to_owned());
+        task.attempt_count = task.attempt_count.saturating_add(1);
+        task.updated_at = now;
+        refresh_task_relations(&mut next, self.auto_unblock);
+        validate_graph(&next)?;
+        self.persist(&next).await?;
+        let claimed = task_for(&next, id);
+        *current = next;
+        Ok(claimed)
+    }
+
+    #[instrument(name = "task.beads.auto_claim", skip(self, agent_id, role))]
+    async fn auto_claim_task(&self, agent_id: &str, role: &str) -> TaskResult<Option<TaskItem>> {
+        let mut current = self.store.lock().await;
+        let mut next = current.clone();
+        let candidate = next
+            .beads
+            .values()
+            .find(|bead| {
+                let task = &bead.task;
+                let lease_expired = task
+                    .lease_expires_at
+                    .as_deref()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .is_some_and(|expires| expires <= Utc::now().fixed_offset());
+                task.status == TaskStatus::Pending
+                    && task.blocked_by.is_empty()
+                    && task
+                        .required_role
+                        .as_deref()
+                        .is_none_or(|required| required == role)
+                    && (task.owner.is_none() || lease_expired)
+            })
+            .map(|bead| bead.task.id.clone());
+        let Some(id) = candidate else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let lease = Utc::now() + chrono::Duration::seconds(300);
+        let task = &mut next.beads.get_mut(&id).expect("candidate exists").task;
+        let next_attempt = task.attempt_count.saturating_add(1);
+        let max_attempts = if task.max_attempts == 0 {
+            3
+        } else {
+            task.max_attempts
+        };
+        if next_attempt >= max_attempts && task.owner.is_some() {
+            task.status = TaskStatus::Quarantined;
+            task.owner = None;
+            task.lease_expires_at = None;
+            task.attempt_count = next_attempt;
+            task.updated_at = now;
+            refresh_task_relations(&mut next, self.auto_unblock);
+            validate_graph(&next)?;
+            self.persist(&next).await?;
+            let quarantined = task_for(&next, &id);
+            *current = next;
+            return Ok(quarantined);
+        }
+        task.owner = Some(agent_id.to_owned());
+        task.claimed_at = Some(now.clone());
+        task.lease_expires_at = Some(lease.to_rfc3339_opts(SecondsFormat::Millis, true));
+        task.claim_source = Some("auto".to_owned());
+        task.claim_role = Some(role.to_owned());
+        task.attempt_count = next_attempt;
+        task.updated_at = now;
+        refresh_task_relations(&mut next, self.auto_unblock);
+        validate_graph(&next)?;
+        self.persist(&next).await?;
+        let claimed = task_for(&next, &id);
+        *current = next;
+        Ok(claimed)
     }
 
     #[instrument(name = "task.beads.format_context", skip(self, tasks), fields(task.backend = "beads_ron", task.operation = "format_for_context", task.id = "", task.status = "", task.ready_count = tracing::field::Empty, task.duration_ms = tracing::field::Empty, task.outcome = tracing::field::Empty))]

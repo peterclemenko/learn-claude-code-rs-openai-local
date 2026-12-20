@@ -16,6 +16,7 @@ const TASK_COLUMNS: &[&str] = &[
     "description",
     "status",
     "owner",
+    "required_role",
     "blocked_by",
     "priority",
     "tags",
@@ -77,6 +78,8 @@ struct TaskToolRequest {
     status: Option<TaskStatus>,
     #[serde(default)]
     owner: PatchValue<String>,
+    #[serde(default)]
+    required_role: PatchValue<String>,
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
     #[serde(default)]
@@ -184,6 +187,12 @@ impl TaskManagementTool {
                 "owner" if value != "-" && !value.is_empty() => {
                     object.insert(column.to_string(), serde_json::Value::String(value.clone()));
                 }
+                "required_role" if value == "~" => {
+                    object.insert(column.to_string(), serde_json::Value::Null);
+                }
+                "required_role" if value != "-" && !value.is_empty() => {
+                    object.insert(column.to_string(), serde_json::Value::String(value.clone()));
+                }
                 "blocked_by" | "tags" if !value.is_empty() => {
                     object.insert(
                         column.to_string(),
@@ -246,11 +255,11 @@ impl super::ToonTool for TaskManagementTool {
     }
 
     fn parameters_signature(&self) -> &'static str {
-        "task[1]{id,subject,description,status,owner,blocked_by,priority,tags,metadata,text,limit}:"
+        "task[1]{id,subject,description,status,owner,required_role,blocked_by,priority,tags,metadata,text,limit}:"
     }
 
     fn result_signature(&self) -> &'static str {
-        "tasks[N]{id,subject,description,status,owner,blocked_by,blocks,priority,tags,metadata,created_at,updated_at}:"
+        "tasks[N]{id,subject,description,status,owner,claimed_at,claim_source,claim_role,required_role,blocked_by,blocks,priority,tags,metadata,created_at,updated_at}:"
     }
 
     #[instrument(name = "tool.task", skip(self, payload), fields(task.backend = %self.backend.backend_name(), task.operation = self.operation.label(), task.id = tracing::field::Empty, task.status = tracing::field::Empty, task.count = tracing::field::Empty, task.duration_ms = tracing::field::Empty, task.outcome = tracing::field::Empty))]
@@ -272,6 +281,8 @@ impl super::ToonTool for TaskManagementTool {
                             description: request.description.unwrap_or_default(),
                             status: request.status,
                             owner: request.owner.into_value(),
+                            required_role: request.required_role.into_value(),
+                            max_attempts: 0,
                             blocked_by: request.blocked_by.unwrap_or_default(),
                             priority: request.priority.into_value(),
                             tags: request.tags.unwrap_or_default(),
@@ -322,6 +333,13 @@ impl super::ToonTool for TaskManagementTool {
                                 description: request.description,
                                 status: request.status,
                                 owner: request.owner.into_update(),
+                                lease_expires_at: None,
+                                attempt_count: None,
+                                max_attempts: None,
+                                claimed_at: None,
+                                claim_source: None,
+                                claim_role: None,
+                                required_role: request.required_role.into_update(),
                                 blocked_by: request.blocked_by,
                                 priority: request.priority.into_update(),
                                 tags: request.tags,

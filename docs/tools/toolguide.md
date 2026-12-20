@@ -38,3 +38,8 @@ This directory documents every agent tool implemented under `learn-claude-code-r
 - [list_cron](./list_cron.md)
 - [get_cron](./get_cron.md)
 
+## Autonomous workers
+
+- [idle](./idle.md)
+- [claim_task](./claim_task.md)
+
