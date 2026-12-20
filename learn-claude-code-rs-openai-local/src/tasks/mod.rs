@@ -84,6 +84,18 @@ pub struct TaskRecord {
     pub description: String,
     pub status: TaskStatus,
     #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub worktree_state: Option<String>,
+    #[serde(default)]
+    pub last_worktree: Option<String>,
+    #[serde(default)]
+    pub closeout: Option<String>,
+    #[serde(default)]
+    pub binding_epoch: u64,
+    #[serde(default)]
+    pub binding_attempt: u32,
+    #[serde(default)]
     pub blocked_by: Vec<String>,
     #[serde(default)]
     pub blocks: Vec<String>,
@@ -185,6 +197,18 @@ pub struct TaskUpdateInput {
     pub required_role: Option<Option<String>>,
     #[serde(default)]
     pub lease_expires_at: Option<Option<String>>,
+    #[serde(default)]
+    pub worktree: Option<Option<String>>,
+    #[serde(default)]
+    pub worktree_state: Option<Option<String>>,
+    #[serde(default)]
+    pub last_worktree: Option<Option<String>>,
+    #[serde(default)]
+    pub closeout: Option<Option<String>>,
+    #[serde(default)]
+    pub binding_epoch: Option<u64>,
+    #[serde(default)]
+    pub binding_attempt: Option<u32>,
     #[serde(default)]
     pub attempt_count: Option<u32>,
     #[serde(default)]
@@ -329,7 +353,7 @@ pub trait TaskBackend: Send + Sync {
 }
 
 pub fn format_tasks_as_toon(tasks: &[TaskItem]) -> String {
-    let columns = "id,subject,description,status,owner,claimed_at,lease_expires_at,claim_source,claim_role,required_role,attempt_count,max_attempts,blocked_by,blocks,priority,tags,metadata,created_at,updated_at";
+    let columns = "id,subject,description,status,owner,claimed_at,lease_expires_at,claim_source,claim_role,required_role,attempt_count,max_attempts,worktree,worktree_state,last_worktree,closeout,binding_epoch,binding_attempt,blocked_by,blocks,priority,tags,metadata,created_at,updated_at";
     let header = format!("tasks[{}]{{{columns}}}:", tasks.len());
     if tasks.is_empty() {
         return header;
@@ -350,6 +374,12 @@ pub fn format_tasks_as_toon(tasks: &[TaskItem]) -> String {
                 task.required_role.clone().unwrap_or_default(),
                 task.attempt_count.to_string(),
                 task.max_attempts.to_string(),
+                task.worktree.clone().unwrap_or_default(),
+                task.worktree_state.clone().unwrap_or_default(),
+                task.last_worktree.clone().unwrap_or_default(),
+                task.closeout.clone().unwrap_or_default(),
+                task.binding_epoch.to_string(),
+                task.binding_attempt.to_string(),
                 task.blocked_by.join(";"),
                 task.blocks.join(";"),
                 task.priority

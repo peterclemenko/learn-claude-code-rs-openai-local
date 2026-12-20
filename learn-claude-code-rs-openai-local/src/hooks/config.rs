@@ -55,6 +55,13 @@ pub(crate) enum HookEvent {
     WorkerTaskReclaimed,
     WorkerTaskQuarantined,
     WorkerCircuitBreaker,
+    WorktreeLaneCreated,
+    WorktreeLaneEntered,
+    WorktreeLaneRun,
+    WorktreeLaneCloseout,
+    WorktreeLaneQuarantine,
+    WorktreeLaneDirtyRetained,
+    WorktreeLaneFailure,
 }
 
 impl HookEvent {
@@ -110,6 +117,13 @@ impl HookEvent {
             Self::WorkerTaskReclaimed => "WorkerTaskReclaimed",
             Self::WorkerTaskQuarantined => "WorkerTaskQuarantined",
             Self::WorkerCircuitBreaker => "WorkerCircuitBreaker",
+            Self::WorktreeLaneCreated => "WorktreeLaneCreated",
+            Self::WorktreeLaneEntered => "WorktreeLaneEntered",
+            Self::WorktreeLaneRun => "WorktreeLaneRun",
+            Self::WorktreeLaneCloseout => "WorktreeLaneCloseout",
+            Self::WorktreeLaneQuarantine => "WorktreeLaneQuarantine",
+            Self::WorktreeLaneDirtyRetained => "WorktreeLaneDirtyRetained",
+            Self::WorktreeLaneFailure => "WorktreeLaneFailure",
         }
     }
 }

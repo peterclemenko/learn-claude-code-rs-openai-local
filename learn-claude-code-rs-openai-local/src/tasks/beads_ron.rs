@@ -296,6 +296,12 @@ impl BeadsRonTaskSystem {
             subject: input.subject.trim().to_owned(),
             description: input.description,
             status: status.as_task_status(),
+            worktree: None,
+            worktree_state: None,
+            last_worktree: None,
+            closeout: None,
+            binding_epoch: 0,
+            binding_attempt: 0,
             blocked_by: Vec::new(),
             blocks: Vec::new(),
             owner: normalize_optional(input.owner),
@@ -375,6 +381,24 @@ impl BeadsRonTaskSystem {
         }
         if let Some(lease_expires_at) = update.lease_expires_at {
             next.beads.get_mut(id).unwrap().task.lease_expires_at = lease_expires_at;
+        }
+        if let Some(worktree) = update.worktree {
+            next.beads.get_mut(id).unwrap().task.worktree = worktree;
+        }
+        if let Some(worktree_state) = update.worktree_state {
+            next.beads.get_mut(id).unwrap().task.worktree_state = worktree_state;
+        }
+        if let Some(last_worktree) = update.last_worktree {
+            next.beads.get_mut(id).unwrap().task.last_worktree = last_worktree;
+        }
+        if let Some(closeout) = update.closeout {
+            next.beads.get_mut(id).unwrap().task.closeout = closeout;
+        }
+        if let Some(binding_epoch) = update.binding_epoch {
+            next.beads.get_mut(id).unwrap().task.binding_epoch = binding_epoch;
+        }
+        if let Some(binding_attempt) = update.binding_attempt {
+            next.beads.get_mut(id).unwrap().task.binding_attempt = binding_attempt;
         }
         if let Some(claim_source) = update.claim_source {
             next.beads.get_mut(id).unwrap().task.claim_source = claim_source;

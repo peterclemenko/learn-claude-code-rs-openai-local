@@ -38,6 +38,10 @@ This directory documents every agent tool implemented under `learn-claude-code-r
 - [list_cron](./list_cron.md)
 - [get_cron](./get_cron.md)
 
+## Worktree isolation
+
+- [worktree_create, worktree_list, worktree_enter, worktree_status, worktree_run, worktree_closeout, worktree_events](./worktree.md)
+
 ## Autonomous workers
 
 - [idle](./idle.md)

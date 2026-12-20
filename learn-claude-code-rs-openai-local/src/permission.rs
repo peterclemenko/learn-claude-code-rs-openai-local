@@ -19,9 +19,19 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "check_background",
     "list_cron",
     "get_cron",
+    "worktree_create",
+    "worktree_list",
+    "worktree_enter",
+    "worktree_status",
+    "worktree_run",
+    "worktree_closeout",
+    "worktree_events",
     "team_transport_switch",
     "team_transport_update",
     "team_a2a_register",
+    "worktree_list",
+    "worktree_status",
+    "worktree_events",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

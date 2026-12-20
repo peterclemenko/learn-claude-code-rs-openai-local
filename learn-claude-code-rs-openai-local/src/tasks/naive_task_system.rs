@@ -117,6 +117,12 @@ impl TaskBackend for NaiveTaskSystem {
             subject: input.subject.trim().to_owned(),
             description: input.description,
             status: TaskStatus::Pending,
+            worktree: None,
+            worktree_state: None,
+            last_worktree: None,
+            closeout: None,
+            binding_epoch: 0,
+            binding_attempt: 0,
             blocked_by: input.blocked_by,
             blocks: Vec::new(),
             owner: normalize_optional(input.owner),
@@ -194,6 +200,24 @@ impl TaskBackend for NaiveTaskSystem {
         }
         if let Some(lease_expires_at) = update.lease_expires_at {
             task.lease_expires_at = lease_expires_at;
+        }
+        if let Some(worktree) = update.worktree {
+            task.worktree = worktree;
+        }
+        if let Some(worktree_state) = update.worktree_state {
+            task.worktree_state = worktree_state;
+        }
+        if let Some(last_worktree) = update.last_worktree {
+            task.last_worktree = last_worktree;
+        }
+        if let Some(closeout) = update.closeout {
+            task.closeout = closeout;
+        }
+        if let Some(binding_epoch) = update.binding_epoch {
+            task.binding_epoch = binding_epoch;
+        }
+        if let Some(binding_attempt) = update.binding_attempt {
+            task.binding_attempt = binding_attempt;
         }
         if let Some(attempt_count) = update.attempt_count {
             task.attempt_count = attempt_count;
@@ -481,6 +505,12 @@ impl TaskBackend for NoopTaskBackend {
             subject: input.subject,
             description: input.description,
             status: TaskStatus::Pending,
+            worktree: None,
+            worktree_state: None,
+            last_worktree: None,
+            closeout: None,
+            binding_epoch: 0,
+            binding_attempt: 0,
             blocked_by: Vec::new(),
             blocks: Vec::new(),
             owner: input.owner,

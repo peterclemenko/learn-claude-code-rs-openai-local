@@ -344,6 +344,12 @@ impl super::ToonTool for TaskManagementTool {
                                 priority: request.priority.into_update(),
                                 tags: request.tags,
                                 metadata: request.metadata,
+                                worktree: None,
+                                worktree_state: None,
+                                last_worktree: None,
+                                closeout: None,
+                                binding_epoch: None,
+                                binding_attempt: None,
                             },
                         )
                         .await?;

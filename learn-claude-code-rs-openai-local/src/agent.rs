@@ -90,6 +90,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) cron: Arc<CronScheduler>,
     pub(crate) teams: Arc<TeamMessageSystem>,
     pub(crate) workers: Arc<crate::teams::worker::AutonomousWorkerManager>,
+    pub(crate) worktrees: Arc<crate::teams::worktree::WorktreeManager>,
 }
 
 pub struct Agent {
@@ -238,11 +239,28 @@ impl Agent {
             Arc::clone(&hooks),
             Arc::clone(&permissions),
         )?);
+        crate::teams::worktree_bridge::register_worktree_bridge(
+            crate::teams::worktree_bridge::WorktreeBridgeConfig::load_or_default(
+                "config/worktree_bridge.ron",
+            )?,
+            &hooks,
+            Arc::clone(&teams),
+        )?;
         let worker_config = teams.autonomous_config();
         let workers = Arc::new(crate::teams::worker::AutonomousWorkerManager::new(
             worker_config,
             teams.transport_status()?.team_id,
             Arc::clone(&teams),
+            Arc::clone(&tasks),
+            Arc::clone(&hooks),
+            Arc::clone(&permissions),
+        )?);
+        let worktrees = Arc::new(crate::teams::worktree::WorktreeManager::new(
+            crate::teams::worktree::WorktreeManagerConfig::new(
+                std::env::current_dir()?.join(".worktrees"),
+                std::env::current_dir()?,
+                false,
+            ),
             Arc::clone(&tasks),
             Arc::clone(&hooks),
             Arc::clone(&permissions),
@@ -266,6 +284,7 @@ impl Agent {
             cron,
             teams,
             workers,
+            worktrees,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -355,6 +374,27 @@ impl Agent {
                 "claim_task" => tools.register(crate::tools::ClaimTaskTool::new(Arc::clone(
                     &runtime.workers,
                 ))),
+                "worktree_create" => tools.register(crate::tools::WorktreeTool::create(
+                    Arc::clone(&runtime.worktrees),
+                )),
+                "worktree_list" => tools.register(crate::tools::WorktreeTool::list(Arc::clone(
+                    &runtime.worktrees,
+                ))),
+                "worktree_enter" => tools.register(crate::tools::WorktreeTool::enter(Arc::clone(
+                    &runtime.worktrees,
+                ))),
+                "worktree_status" => tools.register(crate::tools::WorktreeTool::status(
+                    Arc::clone(&runtime.worktrees),
+                )),
+                "worktree_run" => tools.register(crate::tools::WorktreeTool::run(Arc::clone(
+                    &runtime.worktrees,
+                ))),
+                "worktree_closeout" => tools.register(crate::tools::WorktreeTool::closeout(
+                    Arc::clone(&runtime.worktrees),
+                )),
+                "worktree_events" => tools.register(crate::tools::WorktreeTool::events(
+                    Arc::clone(&runtime.worktrees),
+                )),
                 "delegate_task" => {
                     warn!(
                         agent = %config.name,

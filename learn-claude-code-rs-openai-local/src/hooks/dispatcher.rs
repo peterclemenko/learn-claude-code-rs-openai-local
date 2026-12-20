@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use tracing::{Instrument, error, info, info_span, instrument};
@@ -49,6 +53,10 @@ pub(crate) trait NativeHook: Send + Sync {
     async fn execute(&self, context: HookContext) -> anyhow::Result<HookResponse>;
 }
 
+pub(crate) trait HookSubscriber: Send + Sync {
+    fn on_hook(&self, context: &HookContext);
+}
+
 #[derive(Default)]
 pub(crate) struct NativeHookRegistry {
     hooks: BTreeMap<String, Arc<dyn NativeHook>>,
@@ -68,6 +76,7 @@ impl NativeHookRegistry {
 pub(crate) struct HookDispatcher {
     rules: Arc<Vec<HookRule>>,
     native: Arc<NativeHookRegistry>,
+    subscribers: Arc<RwLock<Vec<Arc<dyn HookSubscriber>>>>,
 }
 
 impl HookDispatcher {
@@ -77,6 +86,7 @@ impl HookDispatcher {
         Self {
             rules: Arc::new(config.rules),
             native: Arc::new(NativeHookRegistry::default()),
+            subscribers: Arc::new(RwLock::new(Vec::new())),
         }
         .with_native(native)
     }
@@ -88,6 +98,17 @@ impl HookDispatcher {
 
     pub(crate) fn disabled() -> Self {
         Self::from_config(HookConfig { rules: Vec::new() })
+    }
+
+    pub(crate) fn register_subscriber(
+        &self,
+        subscriber: Arc<dyn HookSubscriber>,
+    ) -> anyhow::Result<()> {
+        self.subscribers
+            .write()
+            .map_err(|error| anyhow::anyhow!("Hook subscriber registry is poisoned: {error}"))?
+            .push(subscriber);
+        Ok(())
     }
 
     fn matches_rule(rule: &HookRule, event: HookEvent, tool_name: Option<&str>) -> bool {
@@ -280,6 +301,17 @@ impl HookDispatcher {
             }
         }
 
+        let subscribers = match self.subscribers.read() {
+            Ok(subscribers) => subscribers.clone(),
+            Err(error) => {
+                error!(error = %error, "Hook subscriber registry is poisoned");
+                Vec::new()
+            }
+        };
+        for subscriber in subscribers {
+            subscriber.on_hook(&context);
+        }
+
         let duration_ms = dispatch_started
             .elapsed()
             .as_millis()
@@ -389,6 +421,13 @@ impl std::str::FromStr for HookEvent {
             "WorkerTaskReclaimed" => Ok(Self::WorkerTaskReclaimed),
             "WorkerTaskQuarantined" => Ok(Self::WorkerTaskQuarantined),
             "WorkerCircuitBreaker" => Ok(Self::WorkerCircuitBreaker),
+            "WorktreeLaneCreated" => Ok(Self::WorktreeLaneCreated),
+            "WorktreeLaneEntered" => Ok(Self::WorktreeLaneEntered),
+            "WorktreeLaneRun" => Ok(Self::WorktreeLaneRun),
+            "WorktreeLaneCloseout" => Ok(Self::WorktreeLaneCloseout),
+            "WorktreeLaneQuarantine" => Ok(Self::WorktreeLaneQuarantine),
+            "WorktreeLaneDirtyRetained" => Ok(Self::WorktreeLaneDirtyRetained),
+            "WorktreeLaneFailure" => Ok(Self::WorktreeLaneFailure),
             _ => Err(()),
         }
     }

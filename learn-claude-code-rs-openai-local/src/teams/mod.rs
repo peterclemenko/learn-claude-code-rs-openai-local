@@ -5,6 +5,8 @@ pub use config::{
     NatsJetStreamConfig, TeamSystemConfig, TransportBackend,
 };
 pub mod worker;
+pub mod worktree;
+pub mod worktree_bridge;
 
 pub type TeamsConfig = TeamSystemConfig;
 pub type TransportPatch = TransportConfigPatch;
@@ -79,6 +81,8 @@ pub struct TeamMessage {
     pub span_id: String,
     pub correlation_id: String,
 }
+
+pub type TeamEnvelope = TeamMessage;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TransportStatus {
@@ -645,7 +649,7 @@ impl TeamState {
     }
 }
 
-fn current_trace_ids() -> (String, String, String) {
+pub(crate) fn current_trace_ids() -> (String, String, String) {
     let context = opentelemetry::Context::current();
     let binding = context.span();
     let span_context = binding.span_context();

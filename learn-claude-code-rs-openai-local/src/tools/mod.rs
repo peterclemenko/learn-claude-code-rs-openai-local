@@ -7,6 +7,8 @@ mod system_prompt;
 mod task_inspection;
 mod tasks;
 mod todo;
+mod worktree;
+pub use worktree::WorktreeTool;
 
 use std::{
     collections::BTreeMap,
