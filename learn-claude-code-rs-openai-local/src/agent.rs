@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use async_openai::{
     Client,
     config::OpenAIConfig,
+    traits::RequestOptionsBuilder,
     types::chat::{
         ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessage,
         ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
@@ -65,9 +66,20 @@ impl ChatCompletionClient for OpenAiChatCompletionClient {
         &self,
         request: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse> {
-        self.client
-            .chat()
-            .create(request)
+        let mut chat = self.client.chat();
+        if let Some(headers) = crate::acp::current_trace_headers() {
+            if let Some(value) = headers.traceparent {
+                chat = chat
+                    .header("traceparent", value)
+                    .context("Invalid propagated traceparent header")?;
+            }
+            if let Some(value) = headers.tracestate {
+                chat = chat
+                    .header("tracestate", value)
+                    .context("Invalid propagated tracestate header")?;
+            }
+        }
+        chat.create(request)
             .await
             .context("Local OpenAI-compatible chat completion request failed")
     }

@@ -1,3 +1,4 @@
+pub mod acp;
 mod agent;
 pub mod background;
 mod compactor;
@@ -61,6 +62,10 @@ struct Args {
     /// Enable debug-level logs
     #[arg(short, long)]
     verbose: bool,
+
+    /// Serve the Agent Client Protocol over stdio
+    #[arg(long)]
+    acp: bool,
 }
 
 async fn run_prompt(agent: &Agent, prompt: &str) -> Result<()> {
@@ -136,6 +141,8 @@ async fn run() -> Result<()> {
         config.telemetry.enabled,
         &config.telemetry.service_name,
         &config.telemetry.otlp_endpoint,
+        args.acp,
+        args.verbose,
     )?;
     let todo_state = Arc::new(Mutex::new(TodoState::default()));
     let prompt_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -163,7 +170,11 @@ async fn run() -> Result<()> {
             .await?;
     }
 
-    let result = if let Some(prompt) = args.prompt {
+    let result = if args.acp {
+        acp::serve_stdio(Arc::new(agent))
+            .await
+            .map_err(anyhow::Error::from)
+    } else if let Some(prompt) = args.prompt {
         run_prompt(&agent, &prompt).await
     } else {
         run_repl(&agent, &config).await

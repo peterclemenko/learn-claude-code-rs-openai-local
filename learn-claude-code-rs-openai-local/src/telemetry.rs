@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub(crate) struct TelemetryProvider {
     provider: Option<SdkTracerProvider>,
@@ -23,12 +23,29 @@ pub(crate) fn init_telemetry(
     enabled: bool,
     service_name: &str,
     fallback_endpoint: &str,
+    stderr_logs: bool,
+    verbose: bool,
 ) -> Result<TelemetryProvider> {
     let telemetry_enabled = telemetry_enabled(enabled)?;
     if !telemetry_enabled {
-        tracing_subscriber::registry()
-            .try_init()
-            .context("Failed to initialize OpenTelemetry-only tracing subscriber")?;
+        if stderr_logs {
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .with_filter(if verbose {
+                            tracing_subscriber::filter::LevelFilter::DEBUG
+                        } else {
+                            tracing_subscriber::filter::LevelFilter::INFO
+                        }),
+                )
+                .try_init()
+                .context("Failed to initialize stderr tracing subscriber")?;
+        } else {
+            tracing_subscriber::registry()
+                .try_init()
+                .context("Failed to initialize OpenTelemetry-only tracing subscriber")?;
+        }
         return Ok(TelemetryProvider { provider: None });
     }
 
@@ -50,10 +67,26 @@ pub(crate) fn init_telemetry(
         )
         .build();
     let tracer = provider.tracer(service_name);
-    tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(tracer))
-        .try_init()
-        .context("Failed to initialize OpenTelemetry tracing subscriber")?;
+    if stderr_logs {
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(tracer))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_filter(if verbose {
+                        tracing_subscriber::filter::LevelFilter::DEBUG
+                    } else {
+                        tracing_subscriber::filter::LevelFilter::INFO
+                    }),
+            )
+            .try_init()
+            .context("Failed to initialize OpenTelemetry tracing subscriber")?;
+    } else {
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(tracer))
+            .try_init()
+            .context("Failed to initialize OpenTelemetry tracing subscriber")?;
+    }
     Ok(TelemetryProvider {
         provider: Some(provider),
     })
