@@ -393,6 +393,8 @@ mod tests {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
+    use anyhow::Context as _;
+    use futures_util::StreamExt;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use tracing::{Instrument, instrument::WithSubscriber};
@@ -403,7 +405,7 @@ mod tests {
         permission::PermissionManager,
         tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskSystemConfig, TaskUpdateInput},
         teams::{
-            TeamMessageSystem, TeamSystemConfig,
+            TeamMessage, TeamMessageSystem, TeamSystemConfig, TransportBackend,
             worktree::{WorktreeManager, WorktreeManagerConfig},
         },
     };
@@ -421,6 +423,51 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn teams_with_hooks(
+        config: TeamSystemConfig,
+        hooks: Arc<HookDispatcher>,
+    ) -> Arc<TeamMessageSystem> {
+        Arc::new(
+            TeamMessageSystem::new(
+                config,
+                hooks,
+                Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn unique_test_id() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    fn assert_redacted_bridge_message(message: &TeamMessage) {
+        assert_eq!(message.kind, "worktree_summary");
+        for field in [
+            "host_id",
+            "team_id",
+            "task_id",
+            "attempt",
+            "epoch",
+            "state",
+            "outcome",
+            "trace_id",
+            "correlation_id",
+        ] {
+            assert!(message.payload_toon.contains(field));
+        }
+        for forbidden in ["/tmp/private", "secret output", "full diff"] {
+            assert!(!message.payload_toon.contains(forbidden));
+        }
     }
 
     fn summary_context() -> HookContext {
@@ -536,6 +583,140 @@ mod tests {
         ] {
             assert!(bridge.payload_toon.contains(field));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Mosquitto broker; run just test-teams-brokers"]
+    async fn mqtt_broker_integration_forwards_redacted_worktree_bridge_summary()
+    -> anyhow::Result<()> {
+        let broker_url = std::env::var("S15_MQTT_BROKER_URL")
+            .context("S15_MQTT_BROKER_URL must be set by just test-teams-brokers")?;
+        let unique_id = unique_test_id();
+        let topic = format!("s15/worktree-bridge/{unique_id}");
+        let mut subscriber_url =
+            reqwest::Url::parse(&broker_url).context("Invalid test MQTT broker URL")?;
+        subscriber_url
+            .query_pairs_mut()
+            .append_pair("client_id", &format!("worktree-bridge-{unique_id}"));
+        let options = rumqttc::MqttOptions::parse_url(subscriber_url.as_str())
+            .context("Invalid test MQTT broker options")?;
+        let (client, mut eventloop) = rumqttc::AsyncClient::new(options, 16);
+        client
+            .subscribe(&topic, rumqttc::QoS::AtMostOnce)
+            .await
+            .context("Failed to subscribe test MQTT receiver")?;
+
+        let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
+        let (payload_tx, payload_rx) = tokio::sync::oneshot::channel();
+        let eventloop_task = tokio::spawn(async move {
+            let mut subscribed_tx = Some(subscribed_tx);
+            loop {
+                match eventloop.poll().await? {
+                    rumqttc::Event::Incoming(rumqttc::Packet::SubAck(_)) => {
+                        if let Some(subscribed_tx) = subscribed_tx.take() {
+                            let _ = subscribed_tx.send(());
+                        }
+                    }
+                    rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish)) => {
+                        let _ = payload_tx.send(publish.payload.to_vec());
+                        return Ok::<(), rumqttc::ConnectionError>(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), subscribed_rx)
+            .await
+            .context("Timed out waiting for MQTT bridge-test subscription")?
+            .context("MQTT receiver stopped before subscribing")?;
+
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let mut team_config = TeamSystemConfig {
+            backend: TransportBackend::Mqtt,
+            ..Default::default()
+        };
+        team_config.mqtt.broker_url = broker_url;
+        team_config.mqtt.qos = 1;
+        team_config.mqtt.topics.publish = topic;
+        let teams = teams_with_hooks(team_config, Arc::clone(&hooks));
+        register_worktree_bridge(
+            WorktreeBridgeConfig {
+                enabled: true,
+                host_id: "integration-host".to_owned(),
+                max_retries: 0,
+                ..Default::default()
+            },
+            &hooks,
+            teams,
+        )?;
+        hooks.dispatch(summary_context()).await;
+
+        let payload = tokio::time::timeout(Duration::from_secs(10), payload_rx)
+            .await
+            .context("Timed out waiting for MQTT worktree bridge summary")?
+            .context("MQTT receiver stopped before receiving the bridge summary")?;
+        eventloop_task
+            .await
+            .context("MQTT bridge-test receiver task panicked")?
+            .context("MQTT bridge-test event loop failed")?;
+        let message: TeamMessage =
+            serde_json::from_slice(&payload).context("Invalid MQTT team message JSON")?;
+        assert_redacted_bridge_message(&message);
+        assert!(message.payload_toon.contains("integration-host"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local NATS broker; run just test-teams-brokers"]
+    async fn nats_broker_integration_forwards_redacted_worktree_bridge_summary()
+    -> anyhow::Result<()> {
+        let server_url = std::env::var("S15_NATS_SERVER_URL")
+            .context("S15_NATS_SERVER_URL must be set by just test-teams-brokers")?;
+        let subject_prefix = format!("s15.worktree_bridge.{}", unique_test_id());
+        let client = async_nats::connect(&server_url)
+            .await
+            .context("Failed to connect test NATS receiver")?;
+        let mut subscriber = client
+            .subscribe(format!("{subject_prefix}.messages"))
+            .await
+            .context("Failed to subscribe test NATS receiver")?;
+        client
+            .flush()
+            .await
+            .context("Failed to flush NATS bridge-test subscription")?;
+
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let team_config = TeamSystemConfig {
+            backend: TransportBackend::Nats,
+            nats: crate::teams::NatsConfig {
+                servers: vec![server_url],
+                subject_prefix,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let teams = teams_with_hooks(team_config, Arc::clone(&hooks));
+        register_worktree_bridge(
+            WorktreeBridgeConfig {
+                enabled: true,
+                host_id: "integration-host".to_owned(),
+                max_retries: 0,
+                ..Default::default()
+            },
+            &hooks,
+            teams,
+        )?;
+        hooks.dispatch(summary_context()).await;
+
+        let received = tokio::time::timeout(Duration::from_secs(10), subscriber.next())
+            .await
+            .context("Timed out waiting for NATS worktree bridge summary")?
+            .context("NATS subscription ended before receiving the bridge summary")?;
+        let message: TeamMessage =
+            serde_json::from_slice(&received.payload).context("Invalid NATS team message JSON")?;
+        assert_redacted_bridge_message(&message);
+        assert!(message.payload_toon.contains("integration-host"));
+        Ok(())
     }
 
     #[tokio::test]

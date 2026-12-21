@@ -83,6 +83,9 @@ permissions, bounded TOON injection, and A2A using an in-process mock peer and
 Agent Card server. `just test-teams-brokers` starts temporary local
 `mosquitto` and `nats-server` instances for MQTT and NATS integration tests;
 processes and temporary state are cleaned up even on failure.
+Use `just test-teams-brokers-verbose` to also start CLI subscribers for
+`s15/#` and `s15.>`; their output shows the received topic/subject and message
+payload alongside the Rust publish-test results.
 `just test-teams-otel` runs team, hook, and permission span/trace-propagation
 tests.
 

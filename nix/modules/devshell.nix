@@ -25,6 +25,7 @@
           bacon
           mosquitto
           nats-server
+          natscli
           pkg-config
           cacert
         ];
