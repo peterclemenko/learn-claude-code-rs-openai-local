@@ -293,7 +293,16 @@ mod tests {
 
     #[test]
     fn manifest_rejects_secret_and_path_environment_overrides() {
-        for key in ["PATH", "LD_PRELOAD", "SERVICE_TOKEN", "API_KEY"] {
+        for key in [
+            "PATH",
+            "path",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "SERVICE_TOKEN",
+            "API_KEY",
+            "PRIVATE_KEY",
+        ] {
             let mut server = server("safe-mcp");
             server.env.insert(key.to_owned(), "unsafe".to_owned());
             assert!(manifest(server).validate(Path::new(".")).is_err(), "{key}");
@@ -302,8 +311,10 @@ mod tests {
 
     #[test]
     fn manifest_rejects_unpinned_npx_by_default() {
+        let mut server = server("npx");
+        server.args = vec!["-y".to_owned(), "unverified-package".to_owned()];
         assert!(
-            manifest(server("npx"))
+            manifest(server)
                 .validate(Path::new("."))
                 .unwrap_err()
                 .to_string()
@@ -313,8 +324,36 @@ mod tests {
 
     #[test]
     fn manifest_allows_unpinned_runners_only_after_opt_in() {
-        let mut manifest = manifest(server("npx"));
+        let mut npx = server("npx");
+        npx.args = vec!["-y".to_owned(), "unverified-package".to_owned()];
+        let mut manifest = manifest(npx);
         manifest.allow_unpinned_runners = true;
         assert!(manifest.validate(Path::new(".")).is_ok());
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_server_names_and_delimiter_components() {
+        let mut first = server("first-mcp");
+        let mut duplicate = server("second-mcp");
+        duplicate.name = first.name.clone();
+        let duplicate_names = McpManifest {
+            servers: vec![first.clone(), duplicate],
+            ..McpManifest::default()
+        };
+        assert!(
+            duplicate_names
+                .validate(Path::new("."))
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate MCP server name")
+        );
+
+        first.name = "files__admin".to_owned();
+        assert!(manifest(first).validate(Path::new(".")).is_err());
+        let delimiter_plugin = McpManifest {
+            plugin: "local__admin".to_owned(),
+            ..McpManifest::default()
+        };
+        assert!(delimiter_plugin.validate(Path::new(".")).is_err());
     }
 }

@@ -428,6 +428,9 @@ impl std::str::FromStr for HookEvent {
             "WorktreeLaneQuarantine" => Ok(Self::WorktreeLaneQuarantine),
             "WorktreeLaneDirtyRetained" => Ok(Self::WorktreeLaneDirtyRetained),
             "WorktreeLaneFailure" => Ok(Self::WorktreeLaneFailure),
+            "McpServerConnected" => Ok(Self::McpServerConnected),
+            "McpServerDisconnected" => Ok(Self::McpServerDisconnected),
+            "McpServerQuarantined" => Ok(Self::McpServerQuarantined),
             _ => Err(()),
         }
     }
@@ -435,10 +438,17 @@ impl std::str::FromStr for HookEvent {
 
 #[cfg(test)]
 mod otel_hook_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
+    use async_trait::async_trait;
     use opentelemetry::Value;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use rmcp::model::Tool;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
 
@@ -528,6 +538,128 @@ mod otel_hook_tests {
                     && matches!(attribute(span, "hook.timed_out"), Some(Value::Bool(true)))
             })
             .expect("timed-out external hook runner span")
+    }
+
+    struct DependencyQueryHook {
+        backend: Arc<Mutex<Option<Arc<dyn crate::tasks::TaskBackend>>>>,
+        router: Arc<Mutex<Option<Arc<crate::mcp::McpToolRouter>>>>,
+        backend_queries: Arc<AtomicUsize>,
+        router_queries: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NativeHook for DependencyQueryHook {
+        async fn execute(&self, context: HookContext) -> anyhow::Result<HookResponse> {
+            if context.event == HookEvent::TaskCreated.as_name() {
+                let backend = self.backend.lock().unwrap().clone().unwrap();
+                backend
+                    .list_tasks(crate::tasks::TaskFilter::default())
+                    .await?;
+                self.backend_queries.fetch_add(1, Ordering::SeqCst);
+            } else if context.event == HookEvent::McpServerConnected.as_name() {
+                let router = self.router.lock().unwrap().clone().unwrap();
+                router.refresh_tools().await?;
+                self.router_queries.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HookResponse::default())
+        }
+    }
+
+    fn dependency_query_rule(id: &str, event: HookEvent) -> HookRule {
+        HookRule {
+            id: id.to_owned(),
+            name: "Query task and MCP registries".to_owned(),
+            event,
+            matcher: HookMatcher::All,
+            timeout_ms: 2_000,
+            failure_mode: super::super::config::FailureMode::FailClosed,
+            backend: HookBackend::Native {
+                name: "dependency-query".to_owned(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn otel_cross_cutting_hook_queries_do_not_deadlock_task_or_mcp_locks() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let backend_queries = Arc::new(AtomicUsize::new(0));
+        let router_queries = Arc::new(AtomicUsize::new(0));
+        let backend_slot = Arc::new(Mutex::new(None));
+        let router_slot = Arc::new(Mutex::new(None));
+        let mut native = NativeHookRegistry::default();
+        native.register(
+            "dependency-query",
+            DependencyQueryHook {
+                backend: Arc::clone(&backend_slot),
+                router: Arc::clone(&router_slot),
+                backend_queries: Arc::clone(&backend_queries),
+                router_queries: Arc::clone(&router_queries),
+            },
+        );
+        let hooks = Arc::new(
+            HookDispatcher::from_config(HookConfig {
+                rules: vec![
+                    dependency_query_rule("task-query", HookEvent::TaskCreated),
+                    dependency_query_rule("mcp-query", HookEvent::McpServerConnected),
+                ],
+            })
+            .with_native(native),
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut task_config = crate::tasks::TaskSystemConfig::default();
+        task_config.storage_dir = directory.path().join("tasks");
+        let raw_backend = Arc::new(crate::tasks::NaiveTaskSystem::open(&task_config).unwrap());
+        let backend: Arc<dyn crate::tasks::TaskBackend> =
+            crate::tasks::hooked_backend(raw_backend, Arc::clone(&hooks));
+        *backend_slot.lock().unwrap() = Some(Arc::clone(&backend));
+
+        let router = Arc::new(crate::mcp::McpToolRouter::with_test_tools_and_hooks(
+            "queryable",
+            vec![Tool::new(
+                "inspect",
+                "inspect state",
+                serde_json::Map::new(),
+            )],
+            Arc::clone(&hooks),
+        ));
+        *router_slot.lock().unwrap() = Some(Arc::clone(&router));
+
+        let subscriber = otel_only_subscriber(&provider);
+        let operations = async {
+            backend
+                .create_task(crate::tasks::TaskCreateInput {
+                    subject: "hook query task".to_owned(),
+                    ..Default::default()
+                })
+                .await?;
+            router.refresh_tools().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            operations.with_subscriber(subscriber),
+        )
+        .await
+        .expect("hook callback deadlocked while querying a task backend or MCP router")
+        .unwrap();
+        assert_eq!(backend_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(router_queries.load(Ordering::SeqCst), 1);
+
+        let spans = flush_and_shutdown(&exporter, &provider);
+        assert_string_attribute(
+            dispatch_span(&spans, "TaskCreated", "task_create"),
+            "hook.event",
+            "TaskCreated",
+        );
+        assert_string_attribute(
+            dispatch_span(&spans, "McpServerConnected", "queryable"),
+            "hook.event",
+            "McpServerConnected",
+        );
     }
 
     fn rule(event: HookEvent, command: &str, args: Vec<String>) -> HookRule {

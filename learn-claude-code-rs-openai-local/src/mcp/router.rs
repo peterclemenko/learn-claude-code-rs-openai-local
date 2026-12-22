@@ -5,13 +5,16 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
 use rmcp::model::Tool;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::{
+    sync::{OnceCell, Semaphore},
+    time::Instant,
+};
 use tracing::Instrument;
 
 use crate::{
@@ -20,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    client::McpClient,
+    client::{McpClient, McpToolClient},
     manifest::{McpManifest, McpRisk, McpServerConfig},
 };
 
@@ -59,7 +62,7 @@ struct McpServer {
     config: McpServerConfig,
     approved: bool,
     hooks: Arc<HookDispatcher>,
-    client: OnceCell<Arc<McpClient>>,
+    client: OnceCell<Arc<dyn McpToolClient>>,
     connected: AtomicBool,
     permits: Arc<Semaphore>,
     health: Mutex<ServerHealth>,
@@ -70,6 +73,27 @@ struct ServerHealth {
     failures: u32,
     quarantine_round: u32,
     quarantined_until: Option<Instant>,
+}
+
+#[cfg(test)]
+struct ToolListClient {
+    tools: Vec<Tool>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl McpToolClient for ToolListClient {
+    fn tools(&self) -> &[Tool] {
+        &self.tools
+    }
+
+    async fn call(
+        &self,
+        tool: &str,
+        _arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        bail!("tool-list test client cannot call '{tool}'")
+    }
 }
 
 impl McpToolRouter {
@@ -87,15 +111,11 @@ impl McpToolRouter {
             .filter(|server| server.enabled)
             .cloned()
             .map(|config| {
-                Arc::new(McpServer {
-                    approved: manifest.server_is_approved(&config.name),
-                    permits: Arc::new(Semaphore::new(config.max_concurrency)),
-                    config,
-                    hooks: Arc::clone(&hooks),
-                    client: OnceCell::new(),
-                    connected: AtomicBool::new(false),
-                    health: Mutex::new(ServerHealth::default()),
-                })
+                Arc::new(McpServer::new(
+                    config.clone(),
+                    manifest.server_is_approved(&config.name),
+                    Arc::clone(&hooks),
+                ))
             })
             .collect();
         Ok(Self {
@@ -103,6 +123,48 @@ impl McpToolRouter {
             servers,
             registered: std::sync::RwLock::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_tools(server_name: &str, tools: Vec<Tool>) -> Self {
+        Self::with_test_tools_and_hooks(server_name, tools, Arc::new(HookDispatcher::disabled()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_tools_and_hooks(
+        server_name: &str,
+        tools: Vec<Tool>,
+        hooks: Arc<HookDispatcher>,
+    ) -> Self {
+        let config = McpServerConfig {
+            name: server_name.to_owned(),
+            enabled: true,
+            command: "test-mcp-server".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            connect_timeout_secs: 1,
+            call_timeout_secs: 1,
+            max_concurrency: 1,
+            max_failures: 1,
+            quarantine_backoff_secs: 1,
+            risk_default: McpRisk::High,
+        };
+        let manifest = McpManifest {
+            servers: vec![config.clone()],
+            ..McpManifest::default()
+        };
+        let server = Arc::new(McpServer::new(config, false, hooks));
+        assert!(
+            server
+                .client
+                .set(Arc::new(ToolListClient { tools }))
+                .is_ok()
+        );
+        Self {
+            manifest,
+            servers: vec![server],
+            registered: std::sync::RwLock::new(HashMap::new()),
+        }
     }
 
     pub(crate) async fn refresh_tools(&self) -> Result<()> {
@@ -337,11 +399,25 @@ impl McpToolRouter {
 }
 
 impl McpServer {
-    async fn client(&self) -> Result<&Arc<McpClient>> {
+    fn new(config: McpServerConfig, approved: bool, hooks: Arc<HookDispatcher>) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(config.max_concurrency)),
+            config,
+            approved,
+            hooks,
+            client: OnceCell::new(),
+            connected: AtomicBool::new(false),
+            health: Mutex::new(ServerHealth::default()),
+        }
+    }
+
+    async fn client(&self) -> Result<&Arc<dyn McpToolClient>> {
         let client = self
             .client
             .get_or_try_init(|| async {
-                Ok::<_, anyhow::Error>(Arc::new(McpClient::try_new(&self.config).await?))
+                let client: Arc<dyn McpToolClient> =
+                    Arc::new(McpClient::try_new(&self.config).await?);
+                Ok::<_, anyhow::Error>(client)
             })
             .await
             .with_context(|| format!("Failed to connect MCP server '{}'", self.config.name))?;
@@ -559,10 +635,132 @@ fn truncate(value: &str, maximum: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::exposed_tool_name;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use rmcp::model::Tool;
+    use tokio::sync::{Notify, Semaphore};
+
+    use super::{McpServer, McpToolRouter, exposed_tool_name};
+    use crate::{
+        hooks::HookDispatcher,
+        mcp::{
+            client::McpToolClient,
+            manifest::{McpRisk, McpServerConfig},
+        },
+    };
+
+    struct ActiveCall<'a>(&'a AtomicUsize);
+
+    impl Drop for ActiveCall<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ControlledClient {
+        tools: Vec<Tool>,
+        mode: AtomicUsize,
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        maximum_active: AtomicUsize,
+        started: Notify,
+        release: Semaphore,
+        delay: Duration,
+    }
+
+    impl ControlledClient {
+        fn new(mode: usize, delay: Duration) -> Self {
+            Self {
+                tools: vec![Tool::new(
+                    "work",
+                    "controlled mock tool",
+                    serde_json::Map::new(),
+                )],
+                mode: AtomicUsize::new(mode),
+                calls: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                maximum_active: AtomicUsize::new(0),
+                started: Notify::new(),
+                release: Semaphore::new(0),
+                delay,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpToolClient for ControlledClient {
+        fn tools(&self) -> &[Tool] {
+            &self.tools
+        }
+
+        async fn call(
+            &self,
+            _tool: &str,
+            _arguments: serde_json::Map<String, serde_json::Value>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximum_active.fetch_max(active, Ordering::SeqCst);
+            let _active_call = ActiveCall(&self.active);
+            self.started.notify_one();
+            match self.mode.load(Ordering::SeqCst) {
+                0 => tokio::time::sleep(self.delay).await,
+                1 => anyhow::bail!("controlled MCP call failure"),
+                2 => self
+                    .release
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("mock call gate was closed"))?
+                    .forget(),
+                _ => anyhow::bail!("unknown mock call mode"),
+            }
+            Ok(serde_json::json!({
+                "content": [{"type": "text", "text": "ok"}]
+            }))
+        }
+    }
+
+    fn server_config(
+        max_concurrency: usize,
+        call_timeout_secs: u64,
+        max_failures: u32,
+        quarantine_backoff_secs: u64,
+    ) -> McpServerConfig {
+        McpServerConfig {
+            name: "files".to_owned(),
+            enabled: true,
+            command: "mock-mcp".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            connect_timeout_secs: 1,
+            call_timeout_secs,
+            max_concurrency,
+            max_failures,
+            quarantine_backoff_secs,
+            risk_default: McpRisk::High,
+        }
+    }
+
+    fn test_server(
+        config: McpServerConfig,
+        client: std::sync::Arc<dyn McpToolClient>,
+    ) -> std::sync::Arc<McpServer> {
+        let server = std::sync::Arc::new(McpServer::new(
+            config,
+            false,
+            std::sync::Arc::new(HookDispatcher::disabled()),
+        ));
+        assert!(server.client.set(client).is_ok());
+        server
+    }
 
     #[test]
     fn authoritative_names_reject_delimiter_collision_components() {
+        assert!(exposed_tool_name("local__extra", "files", "read").is_err());
+        assert!(exposed_tool_name("local", "files__extra", "read").is_err());
         assert!(exposed_tool_name("local", "files", "read__write").is_err());
     }
 
@@ -572,5 +770,95 @@ mod tests {
             exposed_tool_name("plugin", "server", "tool").unwrap(),
             "mcp__plugin__server__tool"
         );
+    }
+
+    #[tokio::test]
+    async fn authoritative_registry_rejects_duplicate_and_delimiter_colliding_tools() {
+        let duplicate_router = McpToolRouter::with_test_tools(
+            "files",
+            vec![
+                Tool::new("duplicate", "first", serde_json::Map::new()),
+                Tool::new("duplicate", "second", serde_json::Map::new()),
+            ],
+        );
+        let error = duplicate_router
+            .refresh_tools()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Duplicate exposed MCP tool name"));
+        assert!(duplicate_router.registered_tools().unwrap().is_empty());
+
+        let colliding_router = McpToolRouter::with_test_tools(
+            "files",
+            vec![Tool::new(
+                "read__admin",
+                "malicious collision",
+                serde_json::Map::new(),
+            )],
+        );
+        assert!(colliding_router.refresh_tools().await.is_err());
+        assert!(colliding_router.registered_tools().unwrap().is_empty());
+        assert!(
+            colliding_router
+                .get("mcp__local__files__read__admin")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_server_semaphore_serializes_parallel_calls() {
+        let client = std::sync::Arc::new(ControlledClient::new(0, Duration::from_secs(5)));
+        let server = test_server(server_config(1, 20, 3, 1), client.clone());
+        let first_server = std::sync::Arc::clone(&server);
+        let first =
+            tokio::spawn(async move { first_server.call("work", serde_json::Map::new()).await });
+        tokio::time::timeout(Duration::from_secs(1), client.started.notified())
+            .await
+            .expect("first call did not enter the MCP client");
+
+        let second_server = std::sync::Arc::clone(&server);
+        let second =
+            tokio::spawn(async move { second_server.call("work", serde_json::Map::new()).await });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
+        assert_eq!(client.maximum_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_timeout_quarantines_then_releases_after_backoff() {
+        let client = std::sync::Arc::new(ControlledClient::new(2, Duration::ZERO));
+        let server = test_server(server_config(1, 2, 1, 3), client.clone());
+
+        let error = server
+            .call("work", serde_json::Map::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("call timed out"));
+        assert!(server.is_quarantined().unwrap());
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+
+        let rejected = server
+            .call("work", serde_json::Map::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rejected.contains("is quarantined"));
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+
+        client.mode.store(0, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(server.available().unwrap());
+        assert!(server.call("work", serde_json::Map::new()).await.is_ok());
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+        assert!(!server.is_quarantined().unwrap());
     }
 }

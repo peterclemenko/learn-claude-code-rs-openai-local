@@ -1,6 +1,7 @@
 use std::{process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, Tool},
@@ -13,6 +14,17 @@ use tokio::{
 };
 
 use super::manifest::McpServerConfig;
+
+#[async_trait]
+pub(crate) trait McpToolClient: Send + Sync {
+    fn tools(&self) -> &[Tool];
+
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value>;
+}
 
 pub(crate) struct McpClient {
     service: Arc<RunningService<RoleClient, ()>>,
@@ -83,11 +95,7 @@ impl McpClient {
         .map_err(|_| anyhow::anyhow!("MCP server '{}' connection timed out", config.name))?
     }
 
-    pub(crate) fn tools(&self) -> &[Tool] {
-        &self.tools
-    }
-
-    pub(crate) async fn call(
+    async fn call_tool(
         &self,
         tool: &str,
         arguments: serde_json::Map<String, serde_json::Value>,
@@ -108,5 +116,76 @@ impl McpClient {
             );
         }
         serde_json::to_value(result).context("Failed to serialize MCP tool result")
+    }
+}
+
+#[async_trait]
+impl McpToolClient for McpClient {
+    fn tools(&self) -> &[Tool] {
+        &self.tools
+    }
+
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.call_tool(tool, arguments).await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{collections::BTreeMap, path::Path, time::Duration};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_stdio_handshake_reaps_the_child_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("mcp-child.pid");
+        let config = McpServerConfig {
+            name: "stuck".to_owned(),
+            enabled: true,
+            command: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf '%s\\n' \"$$\" > \"$MCP_PID_FILE\"; exec sleep 30".to_owned(),
+            ],
+            env: BTreeMap::from([("MCP_PID_FILE".to_owned(), pid_file.display().to_string())]),
+            connect_timeout_secs: 1,
+            call_timeout_secs: 1,
+            max_concurrency: 1,
+            max_failures: 1,
+            quarantine_backoff_secs: 1,
+            risk_default: super::super::manifest::McpRisk::High,
+        };
+
+        let result = McpClient::try_new(&config).await;
+        let error = match result {
+            Ok(_) => panic!("non-responsive child unexpectedly completed MCP initialization"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("connection timed out"));
+
+        let child_pid = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("MCP child did not start");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Path::new("/proc").join(child_pid.to_string()).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("MCP child process remained after its client transport was dropped");
     }
 }

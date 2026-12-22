@@ -1,12 +1,12 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
@@ -544,13 +544,19 @@ async fn worker_loop(
                             break;
                         }
                     }
-                    set_worker_status(&handle, TeammateStatus::Shutdown);
+                    if !mark_shutdown_if_inbox_empty(&teams, &handle)? {
+                        continue;
+                    }
                     tracing::Span::current().record("worker.state", "Shutdown");
                     tracing::Span::current().record("worker.idle_duration_ms", idle_since.elapsed().as_millis() as i64);
                     dispatch_lifecycle(&hooks, &handle.info, HookEvent::WorkerIdleTimeout, "idle_timeout", "idle_timeout", None).await;
                     dispatch_lifecycle(&hooks, &handle.info, HookEvent::WorkerShutdown, "idle_timeout", "idle_timeout", None).await;
                     return cleanup_worker(&handle, &hooks).await;
                 }
+            }
+            if wake_count >= config.max_wakes || consecutive_errors >= config.max_consecutive_errors
+            {
+                break;
             }
         }
         if wake_count >= config.max_wakes {
@@ -602,6 +608,12 @@ fn set_worker_status(handle: &WorkerHandle, status: TeammateStatus) {
     if let Ok(mut current) = handle.status.lock() {
         *current = status;
     }
+}
+
+fn mark_shutdown_if_inbox_empty(teams: &TeamMessageSystem, handle: &WorkerHandle) -> Result<bool> {
+    Ok(teams
+        .with_empty_inbox(|| set_worker_status(handle, TeammateStatus::Shutdown))?
+        .is_some())
 }
 
 async fn prepare_work_wake(
@@ -704,6 +716,7 @@ async fn shutdown_worker(
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         sync::Arc,
         time::{Duration, UNIX_EPOCH},
     };
@@ -712,7 +725,7 @@ mod tests {
     use crate::{
         hooks::HookDispatcher,
         permission::PermissionManager,
-        tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskSystemConfig},
+        tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskItem, TaskSystemConfig},
         teams::{AutonomousConfig, TeamMessageSystem, TeamSystemConfig},
     };
 
@@ -745,6 +758,29 @@ mod tests {
         );
     }
 
+    async fn wait_for_task(
+        tasks: &dyn TaskBackend,
+        manager: &AutonomousWorkerManager,
+        agent_id: &str,
+        task_id: &str,
+        predicate: impl Fn(&TaskItem) -> bool,
+    ) -> TaskItem {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(task) = tasks.get_task(task_id).await.unwrap()
+                && predicate(&task)
+            {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "task {task_id} did not reach expected state; got {:?}; worker: {:?}",
+            tasks.get_task(task_id).await.unwrap(),
+            manager.worker_status(agent_id)
+        );
+    }
+
     fn test_manager(
         idle_timeout_secs: u64,
     ) -> (
@@ -752,12 +788,7 @@ mod tests {
         Arc<TeamMessageSystem>,
         Arc<dyn TaskBackend>,
     ) {
-        let hooks = Arc::new(HookDispatcher::disabled());
-        let permissions = Arc::new(std::sync::Mutex::new(
-            PermissionManager::allow_all_for_tests(),
-        ));
-        let mut team_config = TeamSystemConfig::default();
-        team_config.autonomous = AutonomousConfig {
+        test_manager_with_config(AutonomousConfig {
             enabled: true,
             idle_poll_interval_ms: 20,
             idle_timeout_secs,
@@ -769,7 +800,34 @@ mod tests {
             max_task_attempts: 3,
             max_wakes: 100,
             max_consecutive_errors: 5,
-        };
+        })
+    }
+
+    fn test_manager_with_config(
+        autonomous: AutonomousConfig,
+    ) -> (
+        Arc<AutonomousWorkerManager>,
+        Arc<TeamMessageSystem>,
+        Arc<dyn TaskBackend>,
+    ) {
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let permissions = Arc::new(std::sync::Mutex::new(
+            PermissionManager::allow_all_for_tests(),
+        ));
+        test_manager_with_permissions(autonomous, permissions)
+    }
+
+    fn test_manager_with_permissions(
+        autonomous: AutonomousConfig,
+        permissions: Arc<std::sync::Mutex<PermissionManager>>,
+    ) -> (
+        Arc<AutonomousWorkerManager>,
+        Arc<TeamMessageSystem>,
+        Arc<dyn TaskBackend>,
+    ) {
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let mut team_config = TeamSystemConfig::default();
+        team_config.autonomous = autonomous;
         let teams = Arc::new(
             TeamMessageSystem::new(team_config, Arc::clone(&hooks), Arc::clone(&permissions))
                 .unwrap(),
@@ -791,7 +849,159 @@ mod tests {
         (manager, teams, tasks)
     }
 
-    #[tokio::test]
+    fn permission_config(strict_profile_active: bool) -> (tempfile::TempDir, PermissionManager) {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("default.ron"),
+            format!(
+                "(fallback_mode: Default, active_profile: {}, persist_always_allow: false)",
+                if strict_profile_active {
+                    "Some(\"strict\")"
+                } else {
+                    "None"
+                }
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("claim_task.ron"),
+            r#"ToolPermissionConfig(
+                tool_name: "claim_task",
+                default_behavior: Allow,
+                safety_checks_enabled: false,
+                rules: [],
+            )"#,
+        )
+        .unwrap();
+        let profile_dir = root.path().join("profiles/strict");
+        fs::create_dir_all(profile_dir.join("permissions")).unwrap();
+        fs::write(
+            profile_dir.join("profile.ron"),
+            r#"ProfileConfig(
+                name: "strict",
+                description: "Test strict profile",
+                fallback_mode: Default,
+                enforce_strict_bash_checks: true,
+            )"#,
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("permissions/claim_task.ron"),
+            r#"ToolPermissionConfig(
+                tool_name: "claim_task",
+                default_behavior: Deny,
+                safety_checks_enabled: false,
+                rules: [],
+            )"#,
+        )
+        .unwrap();
+        let manager = PermissionManager::load(root.path()).unwrap();
+        (root, manager)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn otel_cross_cutting_idle_worker_rechecks_plan_and_strict_profile_changes() {
+        let (permission_dir, permissions) = permission_config(false);
+        let config = AutonomousConfig {
+            enabled: true,
+            idle_poll_interval_ms: 20,
+            idle_timeout_secs: 60,
+            auto_claim_enabled: true,
+            max_workers: 2,
+            shutdown_grace_secs: 1,
+            min_wake_backoff_ms: 10,
+            task_lease_secs: 300,
+            max_task_attempts: 3,
+            max_wakes: 100,
+            max_consecutive_errors: 1_000,
+        };
+        let (manager, _, tasks) =
+            test_manager_with_permissions(config, Arc::new(std::sync::Mutex::new(permissions)));
+        manager
+            .spawn_worker("permission-worker", "builder")
+            .await
+            .unwrap();
+        manager.idle_worker("permission-worker").unwrap();
+        wait_status(&manager, "permission-worker", TeammateStatus::Idle).await;
+
+        manager
+            .permissions
+            .lock()
+            .unwrap()
+            .handle_command("/mode plan")
+            .unwrap();
+        let plan_task = tasks
+            .create_task(TaskCreateInput {
+                subject: "task blocked by plan mode".to_owned(),
+                required_role: Some("builder".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tasks
+                .get_task(&plan_task.id)
+                .await
+                .unwrap()
+                .is_some_and(|task| task.owner.is_none()),
+            "worker claimed a task after plan mode was enabled during idle"
+        );
+
+        manager
+            .permissions
+            .lock()
+            .unwrap()
+            .handle_command("/mode default")
+            .unwrap();
+        wait_for_task(
+            &*tasks,
+            &manager,
+            "permission-worker",
+            &plan_task.id,
+            |task| task.owner.as_deref() == Some("permission-worker"),
+        )
+        .await;
+        wait_status(&manager, "permission-worker", TeammateStatus::Working).await;
+        manager.idle_worker("permission-worker").unwrap();
+        wait_status(&manager, "permission-worker", TeammateStatus::Idle).await;
+
+        let (strict_permission_dir, strict_permissions) = permission_config(true);
+        *manager.permissions.lock().unwrap() = strict_permissions;
+        let strict_task = tasks
+            .create_task(TaskCreateInput {
+                subject: "task blocked by strict profile".to_owned(),
+                required_role: Some("builder".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tasks
+                .get_task(&strict_task.id)
+                .await
+                .unwrap()
+                .is_some_and(|task| task.owner.is_none()),
+            "worker claimed a task after the strict profile was enabled during idle"
+        );
+
+        let (restored_permission_dir, restored_permissions) = permission_config(false);
+        *manager.permissions.lock().unwrap() = restored_permissions;
+        wait_for_task(
+            &*tasks,
+            &manager,
+            "permission-worker",
+            &strict_task.id,
+            |task| task.owner.as_deref() == Some("permission-worker"),
+        )
+        .await;
+        drop(permission_dir);
+        drop(strict_permission_dir);
+        drop(restored_permission_dir);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn otel_autonomous_worker_lifecycle_inbox_wake_and_cooperative_stop() {
         let (manager, teams, _) = test_manager(30);
         manager.spawn_worker("worker-a", "builder").await.unwrap();
@@ -810,7 +1020,7 @@ mod tests {
                 Some("worker-a".to_owned()),
             )
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::advance(Duration::from_millis(50)).await;
         assert_eq!(
             manager.worker_status("worker-a").unwrap().status,
             TeammateStatus::Idle
@@ -826,7 +1036,7 @@ mod tests {
         wait_status(&manager, "worker-a", TeammateStatus::Shutdown).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn otel_autonomous_worker_idle_timeout_shuts_down() {
         let (manager, _, _) = test_manager(1);
         manager
@@ -906,6 +1116,47 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn two_workers_racing_to_auto_claim_one_task_never_double_claim() {
+        let (manager, _, tasks) = test_manager(30);
+        let task = tasks
+            .create_task(TaskCreateInput {
+                subject: "Single claim".to_owned(),
+                required_role: Some("builder".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        manager.spawn_worker("racer-a", "builder").await.unwrap();
+        manager.spawn_worker("racer-b", "builder").await.unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let left_tasks = Arc::clone(&tasks);
+        let left_barrier = Arc::clone(&barrier);
+        let left = tokio::spawn(async move {
+            left_barrier.wait().await;
+            left_tasks.auto_claim_task("racer-a", "builder").await
+        });
+        let right_tasks = Arc::clone(&tasks);
+        let right_barrier = Arc::clone(&barrier);
+        let right = tokio::spawn(async move {
+            right_barrier.wait().await;
+            right_tasks.auto_claim_task("racer-b", "builder").await
+        });
+        barrier.wait().await;
+
+        let left = left.await.unwrap().unwrap();
+        let right = right.await.unwrap().unwrap();
+        let claims = [left, right].into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].id, task.id);
+        assert!(matches!(
+            claims[0].owner.as_deref(),
+            Some("racer-a" | "racer-b")
+        ));
+        assert_eq!(claims[0].attempt_count, 1);
+    }
+
     #[test]
     fn otel_toon_identity_and_wake_context_are_compact() {
         let identity = render_worker_identity_toon("worker-a", "builder", "test-team");
@@ -953,7 +1204,7 @@ mod tests {
         assert!(manager.claim_task("worker-plan", None).await.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn otel_expired_lease_reclaims_and_attempt_limit_quarantines() {
         let (_, _, tasks) = test_manager(30);
         let task = tasks
@@ -999,13 +1250,221 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(quarantined.attempt_count, 2);
-        let claimed_again = tasks
+        let quarantined = tasks
             .auto_claim_task("third-worker", "builder")
             .await
             .unwrap();
-        assert!(
-            claimed_again.is_none_or(|task| task.status == crate::tasks::TaskStatus::Quarantined)
+        let quarantined = quarantined.expect("exhausted task should be quarantined");
+        assert_eq!(quarantined.status, crate::tasks::TaskStatus::Quarantined);
+        assert_eq!(quarantined.attempt_count, 3);
+        assert_eq!(quarantined.owner, None);
+    }
+
+    #[tokio::test]
+    async fn quarantining_an_exhausted_task_does_not_kill_the_worker_pool() {
+        let (manager, _, tasks) = test_manager(30);
+        let expired = "2000-01-01T00:00:00Z";
+        let exhausted = tasks
+            .create_task(TaskCreateInput {
+                subject: "Exhausted".to_owned(),
+                required_role: Some("builder".to_owned()),
+                max_attempts: 1,
+                owner: Some("stale-worker".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tasks
+            .update_task(
+                &exhausted.id,
+                crate::tasks::TaskUpdateInput {
+                    lease_expires_at: Some(Some(expired.to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let available = tasks
+            .create_task(TaskCreateInput {
+                subject: "Available".to_owned(),
+                required_role: Some("builder".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        manager
+            .spawn_worker("surviving-worker", "builder")
+            .await
+            .unwrap();
+        manager.idle_worker("surviving-worker").unwrap();
+        wait_status(&manager, "surviving-worker", TeammateStatus::Idle).await;
+        let exhausted = wait_for_task(
+            &*tasks,
+            &manager,
+            "surviving-worker",
+            &exhausted.id,
+            |task| task.status == crate::tasks::TaskStatus::Quarantined,
+        )
+        .await;
+        assert_eq!(exhausted.attempt_count, 1);
+
+        manager.idle_worker("surviving-worker").unwrap();
+        wait_status(&manager, "surviving-worker", TeammateStatus::Idle).await;
+        let available = wait_for_task(
+            &*tasks,
+            &manager,
+            "surviving-worker",
+            &available.id,
+            |task| task.owner.as_deref() == Some("surviving-worker"),
+        )
+        .await;
+        assert_eq!(available.owner.as_deref(), Some("surviving-worker"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_backoff_and_circuit_breakers_use_the_controlled_clock() {
+        let handle = WorkerHandle {
+            info: WorkerInfo {
+                agent_id: "backoff-worker".to_owned(),
+                role: "builder".to_owned(),
+                team_id: "test-team".to_owned(),
+                status: TeammateStatus::Working,
+            },
+            status: Arc::new(std::sync::Mutex::new(TeammateStatus::Working)),
+            stop: CancellationToken::new(),
+            idle_requested: Arc::new(Notify::new()),
+            join: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let config = AutonomousConfig {
+            min_wake_backoff_ms: 100,
+            max_wakes: 2,
+            ..AutonomousConfig::default()
+        };
+        let mut wake_count = 1;
+        let mut last_work_phase = Some(Instant::now());
+        {
+            let wake = prepare_work_wake(&handle, &config, &mut wake_count, &mut last_work_phase);
+            tokio::pin!(wake);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(99), &mut wake)
+                    .await
+                    .is_err()
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(wake.await);
+        }
+        assert_eq!(wake_count, 2);
+
+        let mut at_limit = 2;
+        assert!(!prepare_work_wake(&handle, &config, &mut at_limit, &mut last_work_phase).await);
+        assert_eq!(at_limit, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_wakes_shuts_down_worker_after_reaching_the_limit() {
+        let (manager, teams, _) = test_manager_with_config(AutonomousConfig {
+            enabled: true,
+            idle_poll_interval_ms: 20,
+            idle_timeout_secs: 30,
+            auto_claim_enabled: true,
+            max_workers: 8,
+            shutdown_grace_secs: 1,
+            min_wake_backoff_ms: 10,
+            task_lease_secs: 300,
+            max_task_attempts: 3,
+            max_wakes: 2,
+            max_consecutive_errors: 5,
+        });
+        manager
+            .spawn_worker("wake-limited", "builder")
+            .await
+            .unwrap();
+        manager.idle_worker("wake-limited").unwrap();
+        wait_status(&manager, "wake-limited", TeammateStatus::Idle).await;
+
+        teams
+            .publish("wake", "payload[1]{text}:first", None)
+            .unwrap();
+        wait_status(&manager, "wake-limited", TeammateStatus::Working).await;
+        manager.idle_worker("wake-limited").unwrap();
+        wait_status(&manager, "wake-limited", TeammateStatus::Idle).await;
+        teams
+            .publish("wake", "payload[1]{text}:second", None)
+            .unwrap();
+        wait_status(&manager, "wake-limited", TeammateStatus::Shutdown).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_consecutive_errors_shuts_down_worker_cleanly() {
+        let (manager, _, _) = test_manager_with_config(AutonomousConfig {
+            enabled: true,
+            idle_poll_interval_ms: 20,
+            idle_timeout_secs: 30,
+            auto_claim_enabled: true,
+            max_workers: 8,
+            shutdown_grace_secs: 1,
+            min_wake_backoff_ms: 10,
+            task_lease_secs: 300,
+            max_task_attempts: 3,
+            max_wakes: 100,
+            max_consecutive_errors: 2,
+        });
+        manager
+            .spawn_worker("error-limited", "builder")
+            .await
+            .unwrap();
+        manager
+            .permissions
+            .lock()
+            .unwrap()
+            .handle_command("/mode plan")
+            .unwrap();
+        manager.idle_worker("error-limited").unwrap();
+        wait_status(&manager, "error-limited", TeammateStatus::Shutdown).await;
+    }
+
+    #[test]
+    fn inbox_arriving_during_shutdown_check_remains_queued() {
+        let (_, teams, _) = test_manager(30);
+        let status = Arc::new(std::sync::Mutex::new(TeammateStatus::Working));
+        let handle = WorkerHandle {
+            info: WorkerInfo {
+                agent_id: "boundary-worker".to_owned(),
+                role: "builder".to_owned(),
+                team_id: "test-team".to_owned(),
+                status: TeammateStatus::Working,
+            },
+            status: Arc::clone(&status),
+            stop: CancellationToken::new(),
+            idle_requested: Arc::new(Notify::new()),
+            join: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let publisher_teams = Arc::clone(&teams);
+        let publisher_barrier = Arc::clone(&barrier);
+        let publisher = std::thread::spawn(move || {
+            publisher_barrier.wait();
+            publisher_teams
+                .publish("wake", "payload[1]{text}:racing", None)
+                .unwrap();
+        });
+
+        barrier.wait();
+        let shutdown = mark_shutdown_if_inbox_empty(&teams, &handle).unwrap();
+        publisher.join().unwrap();
+
+        assert_eq!(
+            *status.lock().unwrap(),
+            if shutdown {
+                TeammateStatus::Shutdown
+            } else {
+                TeammateStatus::Working
+            }
         );
+        let queued = teams.drain_for_turn(teams.turn_inbox_limit()).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].payload_toon, "payload[1]{text}:racing");
     }
 
     #[tokio::test]

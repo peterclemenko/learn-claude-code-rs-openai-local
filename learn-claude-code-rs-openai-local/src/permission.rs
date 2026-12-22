@@ -191,6 +191,7 @@ impl PermissionManager {
             "select_system_prompt",
             "background_run",
             "check_background",
+            "claim_task",
             "schedule_cron",
             "manage_cron",
             "list_cron",

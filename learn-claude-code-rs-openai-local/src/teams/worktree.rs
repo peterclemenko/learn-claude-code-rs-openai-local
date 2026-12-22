@@ -1034,6 +1034,48 @@ mod tests {
         (root, tasks, manager)
     }
 
+    async fn seed_bound_lane(
+        tasks: &Arc<NaiveTaskSystem>,
+        manager: &WorktreeManager,
+        lane_name: &str,
+        worker_id: &str,
+        epoch: u64,
+    ) -> (String, u32) {
+        let task = tasks
+            .create_task(TaskCreateInput {
+                subject: format!("task for {lane_name}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let task = tasks
+            .claim_task(&task.id, worker_id, "builder", "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = task.attempt_count.max(1);
+        tasks
+            .update_task(
+                &task.id,
+                crate::tasks::TaskUpdateInput {
+                    binding_epoch: Some(epoch),
+                    binding_attempt: Some(attempt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .create(lane_name, Some(&task.id), attempt)
+            .await
+            .unwrap();
+        manager
+            .enter(lane_name, &task.id, worker_id, attempt, epoch)
+            .await
+            .unwrap();
+        (task.id, attempt)
+    }
+
     #[tokio::test]
     async fn otel_lane_creation_and_task_binding_rejects_mismatches() {
         let (_root, tasks, manager) = setup("binding").await;
@@ -1133,6 +1175,18 @@ mod tests {
             manager.status("lane-dirty").unwrap().unwrap().status,
             super::WorktreeState::DirtyRetained
         );
+        assert!(lane.path.exists());
+        assert_eq!(
+            fs::read_to_string(lane.path.join("untracked.txt")).unwrap(),
+            "dirty"
+        );
+        let retained = manager.status("lane-dirty").unwrap().unwrap();
+        let closeout = retained.closeout.unwrap();
+        assert!(!closeout.removed);
+        assert!(closeout.dirty);
+        assert!(!closeout.force);
+        assert_eq!(closeout.outcome, "dirty_retained");
+
         let forced = manager
             .closeout("lane-dirty", &task.id, "worker-a", attempt, 3, true, true)
             .await;
@@ -1140,10 +1194,157 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn otel_path_escape_and_root_fallback_are_rejected() {
-        let (_root, _tasks, manager) = setup("escape").await;
+    async fn otel_lease_reclaim_fences_stale_worktree_worker_epoch() {
+        let (root, tasks, manager) = setup("stale-epoch").await;
+        let old_epoch = 7;
+        let new_epoch = 8;
+        let (task_id, old_attempt) =
+            seed_bound_lane(&tasks, &manager, "lane-old", "worker-old", old_epoch).await;
+        tasks
+            .update_task(
+                &task_id,
+                crate::tasks::TaskUpdateInput {
+                    lease_expires_at: Some(Some("2000-01-01T00:00:00Z".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let reclaimed = tasks
+            .auto_claim_task("worker-new", "builder")
+            .await
+            .unwrap()
+            .expect("expired lease should be reclaimed");
+        assert_eq!(reclaimed.attempt_count, old_attempt + 1);
+        assert_eq!(reclaimed.owner.as_deref(), Some("worker-new"));
+        let new_attempt = reclaimed.attempt_count;
+        tasks
+            .update_task(
+                &task_id,
+                crate::tasks::TaskUpdateInput {
+                    binding_epoch: Some(new_epoch),
+                    binding_attempt: Some(new_attempt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .create("lane-new", Some(&task_id), new_attempt)
+            .await
+            .unwrap();
+        manager
+            .enter("lane-new", &task_id, "worker-new", new_attempt, new_epoch)
+            .await
+            .unwrap();
+
+        let stale_run = manager
+            .run(
+                "lane-old",
+                &task_id,
+                "worker-old",
+                old_attempt,
+                old_epoch,
+                "true",
+                &[],
+            )
+            .await;
+        assert!(stale_run.is_err());
+        let stale_closeout = manager
+            .closeout(
+                "lane-old",
+                &task_id,
+                "worker-old",
+                old_attempt,
+                old_epoch,
+                false,
+                false,
+            )
+            .await;
+        assert!(stale_closeout.is_err());
+        assert_eq!(
+            manager.status("lane-old").unwrap().unwrap().status,
+            super::WorktreeState::Entered
+        );
+
+        drop(manager);
+        drop(tasks);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn otel_symlink_traversal_environment_escape_and_root_fallback_are_rejected() {
+        let (root, tasks, manager) = setup("escape").await;
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, manager.config.lane_root.join("linked-outside"))
+            .unwrap();
+
         assert!(manager.create("../escape", None, 1).await.is_err());
+        assert!(
+            manager
+                .create("$HOME/../../outside", None, 1)
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        assert!(manager.create("linked-outside", None, 1).await.is_err());
+        assert!(!outside.join(".git").exists());
         assert!(manager.sub_agent("prompt", None, None).is_err());
+
+        let environment_name = "$HOME";
+        let literal_lane = manager
+            .create(environment_name, None, 1)
+            .await
+            .expect("environment-variable text must not expand outside the lane root");
+        assert_eq!(
+            literal_lane.path,
+            manager.config.lane_root.join(environment_name)
+        );
+        assert!(literal_lane.path.starts_with(&manager.config.lane_root));
+        git(
+            &root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                literal_lane.path.to_str().unwrap(),
+            ],
+        );
+
+        drop(manager);
+        drop(tasks);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn otel_sub_agent_rejects_scope_mismatch_and_requires_approved_root_fallback() {
+        let (root, tasks, manager) = setup("sub-agent-scope").await;
+        manager
+            .create("lane-scoped", Some("task-a"), 1)
+            .await
+            .unwrap();
+        let mismatch = manager.sub_agent("prompt", Some("task-b"), Some("lane-scoped"));
+        assert!(mismatch.is_err());
+        assert!(manager.sub_agent("prompt", None, None).is_err());
+
+        let approved_manager = WorktreeManager::new(
+            WorktreeManagerConfig::new(&manager.config.lane_root, &root, true),
+            tasks.clone(),
+            Arc::new(HookDispatcher::disabled()),
+            Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+        )
+        .unwrap();
+        let fallback = approved_manager.sub_agent("prompt", None, None).unwrap();
+        assert_eq!(fallback.task_id, None);
+        assert_eq!(fallback.worktree, None);
+
+        drop(approved_manager);
+        drop(manager);
+        drop(tasks);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1170,5 +1371,97 @@ mod tests {
             fs::read_to_string(&event_log).unwrap().lines().count(),
             event_count
         );
+    }
+
+    #[tokio::test]
+    async fn otel_parallel_creates_and_closeouts_preserve_index_and_event_log() {
+        let (root, tasks, manager) = setup("mixed-index-contention").await;
+        let manager = Arc::new(manager);
+        let closeout_count = 2;
+        let mut closeouts = Vec::new();
+        for index in 0..closeout_count {
+            let lane_name = format!("closing-{index}");
+            let worker_id = format!("worker-{index}");
+            let (task_id, attempt) =
+                seed_bound_lane(&tasks, &manager, &lane_name, &worker_id, index as u64 + 10).await;
+            closeouts.push((lane_name, worker_id, task_id, attempt, index as u64 + 10));
+        }
+
+        let create_count = 4;
+        let barrier = Arc::new(tokio::sync::Barrier::new(
+            create_count + closeouts.len() + 1,
+        ));
+        let mut jobs = Vec::new();
+        for index in 0..create_count {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            jobs.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.create(&format!("creating-{index}"), None, 1).await
+            }));
+        }
+        for (lane_name, worker_id, task_id, attempt, epoch) in closeouts {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            jobs.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager
+                    .closeout(
+                        &lane_name, &task_id, &worker_id, attempt, epoch, true, false,
+                    )
+                    .await
+            }));
+        }
+        barrier.wait().await;
+        for job in jobs {
+            job.await.unwrap().unwrap();
+        }
+
+        let lanes = manager.list_all().unwrap();
+        assert_eq!(lanes.len(), create_count + closeout_count);
+        assert_eq!(
+            lanes
+                .iter()
+                .filter(|lane| lane.status == super::WorktreeState::Closed)
+                .count(),
+            closeout_count
+        );
+        assert_eq!(
+            lanes
+                .iter()
+                .filter(|lane| lane.status == super::WorktreeState::Created)
+                .count(),
+            create_count
+        );
+
+        let events = manager.events(None).unwrap();
+        assert_eq!(events.len(), create_count + closeout_count * 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event == "create")
+                .count(),
+            create_count + closeout_count
+        );
+        assert_eq!(
+            events.iter().filter(|event| event.event == "enter").count(),
+            closeout_count
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event == "closeout")
+                .count(),
+            closeout_count
+        );
+        let event_log = manager.config.lane_root.join("events.ronl");
+        assert_eq!(
+            fs::read_to_string(&event_log).unwrap().lines().count(),
+            events.len()
+        );
+
+        drop(manager);
+        drop(tasks);
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -655,6 +655,15 @@ impl TeamMessageSystem {
         Ok(messages)
     }
 
+    pub(crate) fn with_empty_inbox<T>(&self, action: impl FnOnce() -> T) -> Result<Option<T>> {
+        let state = self.lock_state()?;
+        if state.inbox.is_empty() {
+            Ok(Some(action()))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn render_drain_toon(&self, messages: &[TeamMessage]) -> String {
         if messages.is_empty() {
             return String::new();

@@ -59,3 +59,4 @@ rmcp = { version = "3.16.0", default-features = false, features = ["client", "tr
 [dev-dependencies]
 futures-util = { workspace = true }
 tempfile = "3.27.0"
+tokio = { workspace = true, features = ["test-util"] }

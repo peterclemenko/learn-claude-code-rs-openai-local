@@ -11,9 +11,9 @@ use agent_client_protocol::{
     Agent, Error as AcpError, Stdio,
     v1::schema::{
         AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification,
-        ContentBlock, ContentChunk, Implementation, InitializeRequest, InitializeResponse,
-        NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
-        SessionNotification, SessionUpdate, StopReason,
+        CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, Implementation,
+        InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+        PromptRequest, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
     },
 };
 use anyhow::{Result, bail};
@@ -318,6 +318,51 @@ impl SessionState {
 #[derive(Clone, Default)]
 struct SessionRegistry(Arc<Mutex<BTreeMap<String, SessionState>>>);
 
+impl SessionRegistry {
+    /// Removes one ACP session and cancels its active and queued turns.
+    ///
+    /// Worktree state is intentionally managed independently so detaching an
+    /// ACP session cannot remove a retained or otherwise dirty lane.
+    #[tracing::instrument(
+        name = "acp.session.detach",
+        skip(self),
+        fields(acp.session_id = %session_id, acp.detached = tracing::field::Empty)
+    )]
+    fn detach(&self, session_id: &str) -> Result<bool> {
+        let session = self
+            .0
+            .lock()
+            .map_err(|error| anyhow::anyhow!("ACP session registry is poisoned: {error}"))?
+            .remove(session_id);
+        let detached = session.is_some();
+        if let Some(session) = session {
+            session.cancel_all();
+        }
+        tracing::Span::current().record("acp.detached", detached);
+        Ok(detached)
+    }
+
+    /// Cancels and removes every session after the stdio connection ends.
+    #[tracing::instrument(
+        name = "acp.sessions.detach_all",
+        skip(self),
+        fields(acp.detached_sessions = tracing::field::Empty)
+    )]
+    fn detach_all(&self) -> Result<usize> {
+        let mut sessions = self
+            .0
+            .lock()
+            .map_err(|error| anyhow::anyhow!("ACP session registry is poisoned: {error}"))?;
+        let detached = sessions.len();
+        for session in sessions.values() {
+            session.cancel_all();
+        }
+        sessions.clear();
+        tracing::Span::current().record("acp.detached_sessions", detached);
+        Ok(detached)
+    }
+}
+
 fn canonical_session_cwd(requested: &Path) -> Result<PathBuf> {
     let cwd = anyhow::Context::with_context(requested.canonicalize(), || {
         format!(
@@ -472,7 +517,7 @@ fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
 pub async fn serve_stdio(agent: Arc<HarnessAgent>) -> agent_client_protocol::Result<()> {
     let sessions = SessionRegistry::default();
     let epoch = Arc::new(AtomicU64::new(1));
-    Agent
+    let connection = Agent
         .v1()
         .name("learn-claude-code-rs-openai-local")
         .on_receive_request(
@@ -647,8 +692,31 @@ pub async fn serve_stdio(agent: Arc<HarnessAgent>) -> agent_client_protocol::Res
             },
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
+                async move |request: CloseSessionRequest, responder, _connection| {
+                    let session_id = request.session_id.to_string();
+                    match sessions.detach(&session_id) {
+                        Ok(true) => responder.respond(CloseSessionResponse::new()),
+                        Ok(false) => {
+                            responder.respond_with_result(Err(AcpError::invalid_params()))
+                        }
+                        Err(error) => responder.respond_with_result(Err(
+                            AcpError::internal_error().data(error.to_string()),
+                        )),
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_to(Stdio::new())
-        .await
+        .await;
+    match (connection, sessions.detach_all()) {
+        (Ok(connection), Ok(_)) => Ok(connection),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(AcpError::internal_error().data(error.to_string())),
+    }
 }
 
 pub fn configure_stdio_logging(verbose: bool) {
@@ -664,7 +732,198 @@ pub fn configure_stdio_logging(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+        time::Duration,
+    };
+
+    use anyhow::Context;
+    use async_openai::types::chat::{CreateChatCompletionRequest, CreateChatCompletionResponse};
+    use opentelemetry::Value;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
     use super::*;
+    use crate::{
+        agent::ChatCompletionClient,
+        context_window::ContextWindowProvider,
+        permission::PermissionManager,
+        tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskSystemConfig, TaskUpdateInput},
+        teams::worktree::{WorktreeManager, WorktreeManagerConfig, WorktreeState},
+        types::{AgentRonConfig, TodoState},
+    };
+
+    struct NoContextWindow;
+
+    #[async_trait::async_trait]
+    impl ContextWindowProvider for NoContextWindow {
+        fn provider_name(&self) -> &'static str {
+            "cross-cutting-test"
+        }
+
+        async fn context_window_tokens(&self, _model: &str) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    struct BlockingChat {
+        started: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatCompletionClient for BlockingChat {
+        async fn complete(
+            &self,
+            _request: CreateChatCompletionRequest,
+        ) -> anyhow::Result<CreateChatCompletionResponse> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    struct FixedChat;
+
+    #[async_trait::async_trait]
+    impl ChatCompletionClient for FixedChat {
+        async fn complete(
+            &self,
+            _request: CreateChatCompletionRequest,
+        ) -> anyhow::Result<CreateChatCompletionResponse> {
+            serde_json::from_value(serde_json::json!({
+                "id": "acp-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ACP turn complete"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2
+                }
+            }))
+            .context("failed to construct test chat response")
+        }
+    }
+
+    fn test_agent(client: Arc<dyn ChatCompletionClient>) -> Arc<HarnessAgent> {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let config = AgentRonConfig::load(repository_root.join("config/agent.ron")).unwrap();
+        Arc::new(
+            HarnessAgent::new_with_chat_client(
+                config,
+                Arc::new(std::sync::Mutex::new(TodoState::default())),
+                Arc::new(NoContextWindow),
+                client,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn dirty_retained_worktree(root: &Path) -> (WorktreeManager, PathBuf) {
+        fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-q"]);
+        git(
+            root,
+            &["config", "user.email", "cross-cutting@example.invalid"],
+        );
+        git(root, &["config", "user.name", "Cross Cutting Test"]);
+        fs::write(root.join("README.md"), "initial\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(
+            root,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+
+        let mut task_config = TaskSystemConfig::default();
+        task_config.storage_dir = root.join("tasks");
+        let tasks: Arc<dyn TaskBackend> = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
+        let task = tasks
+            .create_task(TaskCreateInput {
+                subject: "ACP retained worktree".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let claimed = tasks
+            .claim_task(&task.id, "acp-worker", "builder", "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = claimed.attempt_count.max(1);
+        tasks
+            .update_task(
+                &task.id,
+                TaskUpdateInput {
+                    binding_epoch: Some(12),
+                    binding_attempt: Some(attempt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let lane_root = root.join(".lanes");
+        let manager = WorktreeManager::new(
+            WorktreeManagerConfig::new(&lane_root, root, false),
+            tasks,
+            Arc::new(crate::hooks::HookDispatcher::disabled()),
+            Arc::new(std::sync::Mutex::new(
+                PermissionManager::allow_all_for_tests(),
+            )),
+        )
+        .unwrap();
+        let lane = manager
+            .create("acp-dirty", Some(&task.id), attempt)
+            .await
+            .unwrap();
+        manager
+            .enter("acp-dirty", &task.id, "acp-worker", attempt, 12)
+            .await
+            .unwrap();
+        fs::write(lane.path.join("retained.txt"), "keep me\n").unwrap();
+        assert!(
+            manager
+                .closeout(
+                    "acp-dirty",
+                    &task.id,
+                    "acp-worker",
+                    attempt,
+                    12,
+                    true,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.status("acp-dirty").unwrap().unwrap().status,
+            WorktreeState::DirtyRetained
+        );
+        (manager, lane.path)
+    }
 
     #[test]
     fn trace_headers_round_trip_through_w3c_propagator() {
@@ -727,5 +986,109 @@ mod tests {
             tx.try_send(overflow),
             Err(mpsc::error::TrySendError::Full(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn otel_cross_cutting_acp_detach_cancels_turn_and_preserves_dirty_lane() {
+        let directory = tempfile::tempdir().unwrap();
+        let (worktrees, lane_path) = dirty_retained_worktree(directory.path()).await;
+
+        let blocking_chat = Arc::new(BlockingChat {
+            started: tokio::sync::Notify::new(),
+        });
+        let agent = test_agent(blocking_chat.clone());
+        let session_id = SessionId::new("detach-session".to_owned());
+        let cwd = directory.path().canonicalize().unwrap();
+        let session = SessionState::new(cwd, agent, session_id.clone(), 12);
+        let (status, _status_rx) = mpsc::unbounded_channel();
+        let (_turn_id, response) = session
+            .enqueue(
+                "wait for detach".to_owned(),
+                TraceHeaders::default(),
+                status,
+            )
+            .unwrap();
+        let registry = SessionRegistry::default();
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), session.clone());
+
+        tokio::time::timeout(Duration::from_secs(3), blocking_chat.started.notified())
+            .await
+            .expect("ACP turn never reached the mock provider");
+        assert!(registry.detach(&session_id.to_string()).unwrap());
+        let turn = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .expect("detached ACP turn did not stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.response.stop_reason, StopReason::Cancelled);
+        assert!(registry.0.lock().unwrap().is_empty());
+
+        let retained = worktrees.status("acp-dirty").unwrap().unwrap();
+        assert_eq!(retained.status, WorktreeState::DirtyRetained);
+        assert!(lane_path.join("retained.txt").exists());
+        assert_eq!(
+            fs::read_to_string(lane_path.join("retained.txt")).unwrap(),
+            "keep me\n"
+        );
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn otel_cross_cutting_acp_turn_attributes_are_exported() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("acp-cross-cutting")));
+        let agent = test_agent(Arc::new(FixedChat));
+        let turn = QueuedTurn {
+            turn_id: "19-1".to_owned(),
+            prompt: "test ACP tracing".to_owned(),
+            cancellation: CancellationToken::new(),
+            trace_headers: TraceHeaders::default(),
+            status: mpsc::unbounded_channel().0,
+            response: oneshot::channel().0,
+        };
+        let result = run_turn(
+            agent,
+            SessionId::new("otel-session".to_owned()),
+            19,
+            &turn,
+            std::env::current_dir().unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        assert_eq!(result.output.as_deref(), Some("ACP turn complete"));
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        provider.shutdown().unwrap();
+        let turn_span = spans
+            .iter()
+            .find(|span| {
+                span.name.as_ref() == "swarm.node.turn"
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "turn_id"
+                            && attribute.value == Value::String("19-1".into())
+                    })
+            })
+            .expect("ACP turn span with the expected attributes");
+        assert!(turn_span.attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "session_id"
+                && attribute.value == Value::String("otel-session".into())
+        }));
+        assert!(
+            turn_span.attributes.iter().any(|attribute| {
+                attribute.key.as_str() == "epoch" && attribute.value == Value::String("19".into())
+            }),
+            "unexpected turn span attributes: {:?}",
+            turn_span.attributes
+        );
     }
 }
