@@ -30,8 +30,8 @@ pub struct WorktreeBridgeConfig {
     pub host_id: String,
     #[serde(default = "default_publish_timeout_ms")]
     pub publish_timeout_ms: u64,
-    #[serde(default = "default_buffer_capacity")]
-    pub buffer_capacity: usize,
+    #[serde(default = "default_max_pending_summaries", alias = "buffer_capacity")]
+    pub max_pending_summaries: usize,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
     #[serde(default = "default_retry_delay_ms")]
@@ -44,7 +44,7 @@ impl Default for WorktreeBridgeConfig {
             enabled: false,
             host_id: String::new(),
             publish_timeout_ms: default_publish_timeout_ms(),
-            buffer_capacity: default_buffer_capacity(),
+            max_pending_summaries: default_max_pending_summaries(),
             max_retries: default_max_retries(),
             retry_delay_ms: default_retry_delay_ms(),
         }
@@ -70,8 +70,8 @@ impl WorktreeBridgeConfig {
         if self.publish_timeout_ms == 0 || self.publish_timeout_ms > 30_000 {
             bail!("worktree bridge publish_timeout_ms must be between 1 and 30000");
         }
-        if self.buffer_capacity == 0 || self.buffer_capacity > 1024 {
-            bail!("worktree bridge buffer_capacity must be between 1 and 1024");
+        if self.max_pending_summaries == 0 || self.max_pending_summaries > 1024 {
+            bail!("worktree bridge max_pending_summaries must be between 1 and 1024");
         }
         if self.max_retries > 10 {
             bail!("worktree bridge max_retries must be at most 10");
@@ -356,7 +356,7 @@ pub(crate) fn register_worktree_bridge(
         queue: Mutex::new(VecDeque::new()),
         notify: Notify::new(),
         dropped_count: AtomicU64::new(0),
-        capacity: config.buffer_capacity,
+        capacity: config.max_pending_summaries,
     });
     hooks.register_subscriber(Arc::new(WorktreeBridgeSubscriber {
         config: config.clone(),
@@ -372,7 +372,7 @@ fn default_publish_timeout_ms() -> u64 {
     500
 }
 
-fn default_buffer_capacity() -> usize {
+fn default_max_pending_summaries() -> usize {
     32
 }
 
@@ -389,8 +389,11 @@ mod tests {
     use std::{
         fs,
         process::Command,
-        sync::{Arc, Mutex},
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use anyhow::Context as _;
@@ -405,7 +408,8 @@ mod tests {
         permission::PermissionManager,
         tasks::{NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskSystemConfig, TaskUpdateInput},
         teams::{
-            TeamMessage, TeamMessageSystem, TeamSystemConfig, TransportBackend,
+            TeamEnvelope, TeamMessage, TeamMessageSystem, TeamSystemConfig, TeamTransport,
+            TransportBackend,
             worktree::{WorktreeManager, WorktreeManagerConfig},
         },
     };
@@ -439,6 +443,49 @@ mod tests {
         )
     }
 
+    fn teams_with_transport(
+        config: TeamSystemConfig,
+        transport: Arc<dyn TeamTransport>,
+    ) -> Arc<TeamMessageSystem> {
+        Arc::new(
+            TeamMessageSystem::new_with_transport(
+                config,
+                Arc::new(HookDispatcher::disabled()),
+                Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+                transport,
+            )
+            .unwrap(),
+        )
+    }
+
+    struct HeldPublishTransport {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TeamTransport for HeldPublishTransport {
+        async fn publish(
+            &self,
+            _config: &TeamSystemConfig,
+            _message: &TeamMessage,
+            _recipient: Option<&str>,
+        ) -> anyhow::Result<()> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let _ = self.started.send(());
+                self.release
+                    .lock()
+                    .await
+                    .take()
+                    .expect("first publish has a release receiver")
+                    .await
+                    .context("held publish was released through a closed channel")?;
+            }
+            Ok(())
+        }
+    }
+
     fn unique_test_id() -> String {
         format!(
             "{}-{}",
@@ -450,9 +497,9 @@ mod tests {
         )
     }
 
-    fn assert_redacted_bridge_message(message: &TeamMessage) {
+    fn assert_redacted_bridge_message(message: &TeamEnvelope) {
         assert_eq!(message.kind, "worktree_summary");
-        for field in [
+        let columns = [
             "host_id",
             "team_id",
             "task_id",
@@ -462,27 +509,46 @@ mod tests {
             "outcome",
             "trace_id",
             "correlation_id",
+        ];
+        let rows =
+            crate::types::parse_toon_table(&message.payload_toon, "worktree_summary", &columns)
+                .expect("bridged envelope contains only the safe summary schema");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][2], "task-1");
+        assert_eq!(rows[0][3], "2");
+        assert_eq!(rows[0][4], "9");
+        assert_eq!(rows[0][5], "Entered");
+        assert_eq!(rows[0][6], "run_succeeded");
+        for forbidden in [
+            "/tmp/private",
+            "/home/private",
+            "secret command stdout",
+            "full diff",
+            "SECRET_TOKEN=secret-env-value",
+            "AWS_SECRET_ACCESS_KEY=aws-env-value",
         ] {
-            assert!(message.payload_toon.contains(field));
-        }
-        for forbidden in ["/tmp/private", "secret output", "full diff"] {
             assert!(!message.payload_toon.contains(forbidden));
         }
     }
 
     fn summary_context() -> HookContext {
+        summary_context_for("task-1", 9)
+    }
+
+    fn summary_context_for(task_id: &str, epoch: u64) -> HookContext {
         HookContext {
             event: "WorktreeLaneRun".to_owned(),
             tool_name: Some("worktree".to_owned()),
             tool_input: Some(
-                "worktree_summary[1]{task_id,attempt,epoch,state,outcome}:task-1,2,9,Entered,run_succeeded"
-                    .to_owned(),
+                format!(
+                    "worktree_summary[1]{{task_id,attempt,epoch,state,outcome}}:{task_id},2,{epoch},Entered,run_succeeded"
+                ),
             ),
             tool_output: Some(
-                "worktree_events[1]{path,output,diff}:/tmp/private,secret output,full diff"
+                "command[1]{cwd,stdout,diff,env}:/tmp/private,secret command stdout,full diff,SECRET_TOKEN=secret-env-value; AWS_SECRET_ACCESS_KEY=aws-env-value; HOME=/home/private"
                     .to_owned(),
             ),
-            prompt: None,
+            prompt: Some("Process env included: SECRET_TOKEN=secret-env-value and /home/private".to_owned()),
             subagent_name: None,
             recovery: None,
         }
@@ -500,40 +566,54 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+        let legacy: WorktreeBridgeConfig = ron::from_str("(buffer_capacity: 7)").unwrap();
+        assert_eq!(legacy.max_pending_summaries, 7);
+        let current: WorktreeBridgeConfig = ron::from_str("(max_pending_summaries: 9)").unwrap();
+        assert_eq!(current.max_pending_summaries, 9);
         let mut config = WorktreeBridgeConfig::default();
-        config.buffer_capacity = 0;
+        config.max_pending_summaries = 0;
         assert!(config.validate().is_err());
     }
 
-    #[test]
-    fn bridge_queue_is_bounded_and_drops_oldest() {
-        let queue = super::BridgeQueue {
+    #[tokio::test]
+    async fn dispatcher_keeps_arrival_order_and_drops_oldest_at_max_pending_summaries() {
+        let config = WorktreeBridgeConfig {
+            enabled: true,
+            host_id: "host".to_owned(),
+            max_pending_summaries: 2,
+            ..Default::default()
+        };
+        let hooks = HookDispatcher::disabled();
+        let teams = teams(TeamSystemConfig::default());
+        let queue = Arc::new(super::BridgeQueue {
             queue: Mutex::new(std::collections::VecDeque::new()),
             notify: tokio::sync::Notify::new(),
             dropped_count: std::sync::atomic::AtomicU64::new(0),
-            capacity: 1,
-        };
-        let mut first = super::BridgeSummary {
-            host_id: "host".to_owned(),
-            team_id: "team".to_owned(),
-            task_id: "task-1".to_owned(),
-            attempt: 1,
-            epoch: 1,
-            state: "Entered".to_owned(),
-            outcome: "run".to_owned(),
-            trace_id: "trace".to_owned(),
-            correlation_id: "correlation".to_owned(),
-        };
-        queue.enqueue(first.clone());
-        first.task_id = "task-2".to_owned();
-        queue.enqueue(first);
+            capacity: config.max_pending_summaries,
+        });
+        hooks
+            .register_subscriber(Arc::new(super::WorktreeBridgeSubscriber {
+                config,
+                teams,
+                queue: Arc::clone(&queue),
+            }))
+            .unwrap();
+
+        hooks.dispatch(summary_context_for("task-9", 9)).await;
+        hooks.dispatch(summary_context_for("task-3", 3)).await;
+        hooks.dispatch(summary_context_for("task-7", 7)).await;
+
         assert_eq!(
             queue
                 .dropped_count
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
-        assert_eq!(queue.pop().unwrap().summary.task_id, "task-2");
+        let first = queue.pop().unwrap().summary;
+        let second = queue.pop().unwrap().summary;
+        assert_eq!((first.task_id.as_str(), first.epoch), ("task-3", 3));
+        assert_eq!((second.task_id.as_str(), second.epoch), ("task-7", 7));
+        assert!(queue.pop().is_none());
     }
 
     #[tokio::test]
@@ -567,22 +647,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        for forbidden in ["/tmp/private", "secret output", "full diff"] {
-            assert!(!bridge.payload_toon.contains(forbidden));
-        }
-        for field in [
-            "host_id",
-            "team_id",
-            "task_id",
-            "attempt",
-            "epoch",
-            "state",
-            "outcome",
-            "trace_id",
-            "correlation_id",
-        ] {
-            assert!(bridge.payload_toon.contains(field));
-        }
+        assert_redacted_bridge_message(&bridge);
     }
 
     #[tokio::test]
@@ -790,7 +855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_down_does_not_block_worktree_closeout() {
+    async fn broker_timeout_does_not_block_worktree_closeout() {
         let root = std::env::temp_dir().join(format!(
             "bridge-down-{}-{}",
             std::process::id(),
@@ -851,12 +916,18 @@ mod tests {
         let hooks = Arc::new(HookDispatcher::disabled());
         let mut team_config = TeamSystemConfig::default();
         team_config.backend = crate::teams::TransportBackend::Mqtt;
-        team_config.mqtt.broker_url = "mqtt://127.0.0.1:1".to_owned();
-        let teams = teams(team_config);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let transport = Arc::new(HeldPublishTransport {
+            started: started_tx,
+            release: tokio::sync::Mutex::new(Some(release_rx)),
+            calls: AtomicUsize::new(0),
+        });
+        let teams = teams_with_transport(team_config, transport);
         register_worktree_bridge(
             WorktreeBridgeConfig {
                 enabled: true,
-                publish_timeout_ms: 500,
+                publish_timeout_ms: 30_000,
                 max_retries: 0,
                 retry_delay_ms: 0,
                 ..Default::default()
@@ -880,27 +951,16 @@ mod tests {
             .enter("bridge-lane", &task.id, "worker-a", attempt, 5)
             .await
             .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("bridge publish did not start")
+                .is_some()
+        );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if teams
-                .drain_for_turn(16)
-                .unwrap()
-                .iter()
-                .any(|message| message.kind == "worktree_summary")
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "bridge did not begin publishing to the unavailable broker"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        let started = Instant::now();
-        manager
-            .closeout(
+        let closeout = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.closeout(
                 "bridge-lane",
                 &task.id,
                 "worker-a",
@@ -908,9 +968,13 @@ mod tests {
                 5,
                 false,
                 false,
-            )
-            .await
-            .unwrap();
-        assert!(started.elapsed() < Duration::from_millis(250));
+            ),
+        )
+        .await
+        .expect("worktree closeout waited on the held broker publish");
+        closeout.unwrap();
+        release_tx
+            .send(())
+            .expect("held broker publish should still be waiting");
     }
 }

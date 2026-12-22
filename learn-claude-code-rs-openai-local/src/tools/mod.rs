@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
 use async_trait::async_trait;
 use tracing::{Instrument, info, instrument};
@@ -24,6 +24,7 @@ use tracing::{Instrument, info, instrument};
 use crate::{
     error_recovery::{ErrorKind, ErrorRecoveryEngine, RecoveryAction},
     hooks::{HookContext, HookDecision, HookDispatcher, HookEvent},
+    mcp::{McpToolRouter, RegisteredMcpTool, normalized_call_toon},
     permission::{PermissionBehavior, PermissionManager},
     types::toon_table,
 };
@@ -76,6 +77,7 @@ pub struct ToolRegistry {
     hooks: Arc<HookDispatcher>,
     recovery: Arc<ErrorRecoveryEngine>,
     failure_attempts: Mutex<BTreeMap<String, u32>>,
+    mcp: Option<Arc<McpToolRouter>>,
 }
 
 #[async_trait]
@@ -113,6 +115,7 @@ impl ToolRegistry {
             hooks: Arc::new(HookDispatcher::disabled()),
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
+            mcp: None,
         }
     }
 
@@ -127,15 +130,28 @@ impl ToolRegistry {
             hooks,
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
+            mcp: None,
         }
+    }
+
+    pub(crate) fn with_mcp(
+        permissions: Arc<Mutex<PermissionManager>>,
+        hooks: Arc<HookDispatcher>,
+        recovery: Arc<ErrorRecoveryEngine>,
+        mcp: Arc<McpToolRouter>,
+    ) -> Self {
+        let mut registry = Self::with_permissions_and_hooks(permissions, hooks, recovery);
+        registry.mcp = Some(mcp);
+        registry
     }
 
     pub fn register(&mut self, tool: impl ToonTool + 'static) {
         self.tools.insert(tool.name(), Arc::new(tool));
     }
 
-    pub fn openai_tools(&self) -> Vec<ChatCompletionTools> {
-        self.tools
+    pub fn openai_tools(&self) -> Result<Vec<ChatCompletionTools>> {
+        let mut tools = self
+            .tools
             .values()
             .map(|tool| {
                 ChatCompletionTools::Function(ChatCompletionTool {
@@ -152,7 +168,47 @@ impl ToolRegistry {
                     },
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(mcp) = &self.mcp {
+            tools.extend(mcp.openai_tools()?);
+        }
+        Ok(tools)
+    }
+
+    pub(crate) fn summary_toon(&self) -> Result<String> {
+        let mut rows = self
+            .tools
+            .values()
+            .map(|tool| {
+                toon_table(
+                    "tool",
+                    &["name", "source", "signature"],
+                    &[
+                        tool.name().to_owned(),
+                        "native".to_owned(),
+                        tool.parameters_signature().to_owned(),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Some(mcp) = &self.mcp {
+            let mcp_rows = mcp.tools_summary_toon()?;
+            if !mcp_rows.is_empty() {
+                rows.push(mcp_rows);
+            }
+        }
+        Ok(rows.join("\n"))
+    }
+
+    pub(crate) fn mcp_summary_toon(&self) -> Result<Option<String>> {
+        self.mcp.as_ref().map(|mcp| mcp.summary_toon()).transpose()
+    }
+
+    pub(crate) async fn refresh_mcp_tools(&self) -> Result<()> {
+        if let Some(mcp) = &self.mcp {
+            mcp.refresh_tools().await?;
+        }
+        Ok(())
     }
 
     #[instrument(name = "tool.dispatch", skip(self, payload), fields(tool = name))]
@@ -161,6 +217,13 @@ impl ToolRegistry {
     }
 
     pub async fn dispatch_with_metrics(&self, name: &str, payload: &str) -> Result<ToolExecution> {
+        if let Some(mcp) = &self.mcp
+            && let Some(registered) = mcp.get(name)?
+        {
+            return self
+                .dispatch_mcp_with_metrics(mcp, &registered, payload)
+                .await;
+        }
         let Some(tool) = self.tools.get(name) else {
             let span = tracing::info_span!(
                 "tool.execution",
@@ -338,6 +401,155 @@ impl ToolRegistry {
         Ok(ToolExecution { output, metrics })
     }
 
+    async fn dispatch_mcp_with_metrics(
+        &self,
+        router: &McpToolRouter,
+        registered: &RegisteredMcpTool,
+        payload: &str,
+    ) -> Result<ToolExecution> {
+        let lane = crate::acp::current_session_cwd()
+            .filter(|cwd| std::env::current_dir().is_ok_and(|root| root != *cwd))
+            .map(|cwd| cwd.display().to_string());
+        let mut effective_payload = normalized_call_toon(registered, payload, lane.as_deref())?;
+        let pre_hook = self
+            .hooks
+            .dispatch(HookContext {
+                event: HookEvent::PreToolUse.as_name().to_owned(),
+                tool_name: Some(registered.exposed_name.clone()),
+                tool_input: Some(effective_payload.clone()),
+                tool_output: None,
+                prompt: None,
+                subagent_name: None,
+                recovery: None,
+            })
+            .await;
+        if pre_hook.decision == HookDecision::Deny {
+            let output = toon_table(
+                "mcp_denied",
+                &["tool", "reason"],
+                &[
+                    registered.exposed_name.clone(),
+                    pre_hook
+                        .reason
+                        .unwrap_or_else(|| "Denied by PreToolUse hook".to_owned()),
+                ],
+            );
+            return Ok(Self::mcp_execution(
+                &registered.exposed_name,
+                payload,
+                output,
+                0,
+                false,
+            ));
+        }
+        if let Some(modified) = pre_hook.modified_arguments {
+            let value: serde_json::Value = serde_json::from_str(&modified)
+                .context("MCP PreToolUse modifications must be a JSON object")?;
+            anyhow::ensure!(
+                value.is_object(),
+                "MCP PreToolUse modifications must be a JSON object"
+            );
+            effective_payload = normalized_call_toon(registered, &modified, lane.as_deref())?;
+        }
+
+        let manager_payload = serde_json::json!({
+            "source": "Mcp",
+            "plugin": registered.plugin,
+            "server": registered.server_name,
+            "tool": registered.tool_name,
+            "risk": format!("{:?}", registered.risk),
+            "worktree_lane": lane,
+            "arguments_toon": effective_payload,
+        })
+        .to_string();
+        let (allowed, denial_reason) = if let Some(permissions) = &self.permissions {
+            let mut manager = permissions.lock().map_err(|error| {
+                anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
+            })?;
+            let (behavior, reason) = manager.check_mcp(
+                &registered.exposed_name,
+                &manager_payload,
+                registered.risk,
+                registered.server_is_approved(),
+            );
+            match behavior {
+                PermissionBehavior::Allow => (true, None),
+                PermissionBehavior::Deny => (false, Some(reason)),
+                PermissionBehavior::Ask => {
+                    let allowed = manager.ask_user(&registered.exposed_name, &manager_payload)?;
+                    (allowed, (!allowed).then_some("Denied by user".to_owned()))
+                }
+            }
+        } else {
+            (
+                false,
+                Some("MCP calls require PermissionManager".to_owned()),
+            )
+        };
+        let started_at = Instant::now();
+        let result = if allowed {
+            let arguments: serde_json::Value =
+                serde_json::from_str(payload).context("MCP arguments must be valid JSON")?;
+            let arguments = arguments
+                .as_object()
+                .context("MCP arguments must be a JSON object")?
+                .clone();
+            router.call(registered, arguments).await
+        } else {
+            Ok(toon_table(
+                "mcp_denied",
+                &["tool", "reason"],
+                &[
+                    registered.exposed_name.clone(),
+                    denial_reason.unwrap_or_else(|| "Denied".to_owned()),
+                ],
+            ))
+        };
+        let duration_ms = started_at
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                return self
+                    .handle_tool_error(
+                        &registered.exposed_name,
+                        &effective_payload,
+                        error.to_string(),
+                        duration_ms,
+                        &tracing::Span::current(),
+                    )
+                    .await;
+            }
+        };
+        let post_hook = self
+            .hooks
+            .dispatch(HookContext {
+                event: HookEvent::PostToolUse.as_name().to_owned(),
+                tool_name: Some(registered.exposed_name.clone()),
+                tool_input: Some(effective_payload),
+                tool_output: Some(output.clone()),
+                prompt: None,
+                subagent_name: None,
+                recovery: None,
+            })
+            .await;
+        let mut output = output;
+        for reminder in post_hook.reminders {
+            output.push_str("\n\nHook reminder (TOON):\n");
+            output.push_str(&reminder);
+        }
+        Ok(Self::mcp_execution(
+            &registered.exposed_name,
+            payload,
+            output,
+            duration_ms,
+            allowed,
+        ))
+    }
+
     fn next_failure_attempt(&self, name: &str) -> Result<u32> {
         let mut attempts = self
             .failure_attempts
@@ -346,6 +558,27 @@ impl ToolRegistry {
         let attempt = attempts.entry(name.to_owned()).or_default();
         *attempt = attempt.saturating_add(1);
         Ok(*attempt)
+    }
+
+    fn mcp_execution(
+        name: &str,
+        input: &str,
+        output: String,
+        duration_ms: u64,
+        succeeded: bool,
+    ) -> ToolExecution {
+        ToolExecution {
+            metrics: ToolExecutionMetrics {
+                tool: name.to_owned(),
+                duration_ms,
+                input_bytes: input.len(),
+                estimated_input_tokens: estimated_tokens(input.len()),
+                output_bytes: output.len(),
+                estimated_output_tokens: estimated_tokens(output.len()),
+                succeeded,
+            },
+            output,
+        }
     }
 
     fn reset_failure_attempts(&self, name: &str) -> Result<()> {
@@ -539,7 +772,7 @@ mod tests {
         registry.register(ManageCronTool::new(Arc::clone(&cron)));
         registry.register(ListCronTool::new(Arc::clone(&cron)));
         registry.register(GetCronTool::new(cron));
-        let tools = registry.openai_tools();
+        let tools = registry.openai_tools().unwrap();
 
         assert_eq!(tools.len(), 11);
         let bash_tool = tools

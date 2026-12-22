@@ -1,0 +1,7 @@
+(
+    plugin: "local",
+    allow_unpinned_runners: false,
+    approved_servers: [],
+    allowed_http_hosts: [],
+    servers: [],
+)

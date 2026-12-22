@@ -1059,7 +1059,7 @@ mod tests {
         let mut registry = crate::tools::ToolRegistry::new();
         registry.register(crate::tools::IdleWorkerTool::new(Arc::clone(&manager)));
         registry.register(crate::tools::ClaimTaskTool::new(Arc::clone(&manager)));
-        let tools = registry.openai_tools();
+        let tools = registry.openai_tools().unwrap();
         assert!(tools.iter().any(|tool| {
             match tool {
                 async_openai::types::chat::ChatCompletionTools::Function(function) => {

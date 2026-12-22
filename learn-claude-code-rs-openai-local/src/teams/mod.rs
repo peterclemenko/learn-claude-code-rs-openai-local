@@ -13,7 +13,7 @@ pub type TransportPatch = TransportConfigPatch;
 pub type A2aPeerConfig = A2aPeer;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,6 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use chrono::Utc;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
@@ -106,13 +107,74 @@ pub struct TransportSwitchResult {
 struct TeamState {
     config: TeamSystemConfig,
     inbox: VecDeque<TeamMessage>,
+    message_ids: MessageIdWindow,
     last_switch_source: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct MessageIdWindow {
+    capacity: usize,
+    ids: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl MessageIdWindow {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if self.seen.contains(&id) {
+            return false;
+        }
+        if self.ids.len() == self.capacity {
+            if let Some(expired) = self.ids.pop_front() {
+                self.seen.remove(&expired);
+            }
+        }
+        self.seen.insert(id.clone());
+        self.ids.push_back(id);
+        true
+    }
+}
+
+#[async_trait]
+pub(crate) trait TeamTransport: Send + Sync {
+    async fn publish(
+        &self,
+        config: &TeamSystemConfig,
+        message: &TeamMessage,
+        recipient: Option<&str>,
+    ) -> Result<()>;
+}
+
+struct NetworkTeamTransport;
+
+#[async_trait]
+impl TeamTransport for NetworkTeamTransport {
+    async fn publish(
+        &self,
+        config: &TeamSystemConfig,
+        message: &TeamMessage,
+        recipient: Option<&str>,
+    ) -> Result<()> {
+        match config.backend {
+            TransportBackend::Naive => Ok(()),
+            TransportBackend::Mqtt => mqtt_publish(&config.mqtt, message).await,
+            TransportBackend::Nats => nats_publish(&config.nats, message).await,
+            TransportBackend::A2a => a2a_publish(&config.a2a, message, recipient).await,
+        }
+    }
 }
 
 pub struct TeamMessageSystem {
     state: Mutex<TeamState>,
     hooks: Arc<HookDispatcher>,
     permissions: Arc<Mutex<PermissionManager>>,
+    transport: Arc<dyn TeamTransport>,
     reentry_guard: AtomicBool,
     message_sequence: AtomicU64,
     inbox_changed: Notify,
@@ -141,18 +203,7 @@ impl TeamMessageSystem {
         permissions: Arc<Mutex<PermissionManager>>,
     ) -> Result<Self> {
         let config = TeamSystemConfig::load_or_default(path)?;
-        Ok(Self {
-            state: Mutex::new(TeamState {
-                config,
-                inbox: VecDeque::new(),
-                last_switch_source: None,
-            }),
-            hooks,
-            permissions,
-            reentry_guard: AtomicBool::new(false),
-            message_sequence: AtomicU64::new(0),
-            inbox_changed: Notify::new(),
-        })
+        Self::with_transport(config, hooks, permissions, Arc::new(NetworkTeamTransport))
     }
 
     #[cfg(test)]
@@ -161,15 +212,37 @@ impl TeamMessageSystem {
         hooks: Arc<HookDispatcher>,
         permissions: Arc<Mutex<PermissionManager>>,
     ) -> Result<Self> {
+        Self::with_transport(config, hooks, permissions, Arc::new(NetworkTeamTransport))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_transport(
+        config: TeamSystemConfig,
+        hooks: Arc<HookDispatcher>,
+        permissions: Arc<Mutex<PermissionManager>>,
+        transport: Arc<dyn TeamTransport>,
+    ) -> Result<Self> {
+        Self::with_transport(config, hooks, permissions, transport)
+    }
+
+    fn with_transport(
+        config: TeamSystemConfig,
+        hooks: Arc<HookDispatcher>,
+        permissions: Arc<Mutex<PermissionManager>>,
+        transport: Arc<dyn TeamTransport>,
+    ) -> Result<Self> {
         config.validate()?;
+        let message_id_capacity = config.max_queue_depth;
         Ok(Self {
             state: Mutex::new(TeamState {
                 config,
                 inbox: VecDeque::new(),
+                message_ids: MessageIdWindow::new(message_id_capacity),
                 last_switch_source: None,
             }),
             hooks,
             permissions,
+            transport,
             reentry_guard: AtomicBool::new(false),
             message_sequence: AtomicU64::new(0),
             inbox_changed: Notify::new(),
@@ -467,6 +540,7 @@ impl TeamMessageSystem {
             span_id: trace.1,
             correlation_id: trace.2,
         };
+        state.message_ids.insert(message.id.clone());
         if state.inbox.len() >= state.config.max_queue_depth {
             state.inbox.pop_front();
         }
@@ -507,15 +581,41 @@ impl TeamMessageSystem {
     ) -> Result<TeamMessage> {
         let message = self.publish(kind, payload_toon, recipient.clone())?;
         let config = self.lock_state()?.config.clone();
-        match config.backend {
-            TransportBackend::Naive => {}
-            TransportBackend::Mqtt => mqtt_publish(&config.mqtt, &message).await?,
-            TransportBackend::Nats => nats_publish(&config.nats, &message).await?,
-            TransportBackend::A2a => {
-                a2a_publish(&config.a2a, &message, recipient.as_deref()).await?
-            }
-        }
+        self.transport
+            .publish(&config, &message, recipient.as_deref())
+            .await?;
         Ok(message)
+    }
+
+    /// Accepts a transport-delivered envelope unless its ID is still in the
+    /// bounded recent-message window.
+    ///
+    /// Returns `true` when the envelope is queued and `false` when it is a
+    /// duplicate within the window. The window uses the configured inbox
+    /// capacity so old IDs become admissible again after enough unique
+    /// messages have passed through it.
+    #[instrument(
+        name = "team.message.receive",
+        skip(self, message),
+        fields(team.id = %message.team_id, msg.id = %message.id, msg.outcome = tracing::field::Empty)
+    )]
+    pub(crate) fn receive(&self, message: TeamMessage) -> Result<bool> {
+        if message.id.trim().is_empty() {
+            bail!("Received team message ID must not be empty");
+        }
+        let mut state = self.lock_state()?;
+        if !state.message_ids.insert(message.id.clone()) {
+            tracing::Span::current().record("msg.outcome", "duplicate");
+            return Ok(false);
+        }
+        if state.inbox.len() >= state.config.max_queue_depth {
+            state.inbox.pop_front();
+        }
+        state.inbox.push_back(message);
+        drop(state);
+        self.inbox_changed.notify_one();
+        tracing::Span::current().record("msg.outcome", "queued");
+        Ok(true)
     }
 
     #[instrument(
@@ -959,6 +1059,43 @@ mod tests {
         .unwrap()
     }
 
+    #[derive(Default)]
+    struct RecordingTransport {
+        calls: Mutex<Vec<(TransportBackend, TeamMessage, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl TeamTransport for RecordingTransport {
+        async fn publish(
+            &self,
+            config: &TeamSystemConfig,
+            message: &TeamMessage,
+            recipient: Option<&str>,
+        ) -> Result<()> {
+            self.calls.lock().unwrap().push((
+                config.backend,
+                message.clone(),
+                recipient.map(str::to_owned),
+            ));
+            Ok(())
+        }
+    }
+
+    fn team_message(id: &str) -> TeamMessage {
+        TeamMessage {
+            id: id.to_owned(),
+            kind: "task".to_owned(),
+            team_id: "team".to_owned(),
+            sender_id: "sender".to_owned(),
+            sender_role: "worker".to_owned(),
+            recipient: None,
+            payload_toon: "task[1]{id}:task-1".to_owned(),
+            trace_id: "trace".to_owned(),
+            span_id: "span".to_owned(),
+            correlation_id: "correlation".to_owned(),
+        }
+    }
+
     struct NoopTestHook;
 
     #[async_trait]
@@ -1019,6 +1156,86 @@ mod tests {
                 assert!(config.validate().is_err());
             },
         );
+    }
+
+    #[tokio::test]
+    async fn team_publish_routes_all_backends_through_transport_seam() {
+        let transport = Arc::new(RecordingTransport::default());
+        for backend in [
+            TransportBackend::Naive,
+            TransportBackend::Mqtt,
+            TransportBackend::Nats,
+            TransportBackend::A2a,
+        ] {
+            let config = TeamSystemConfig {
+                backend,
+                ..TeamSystemConfig::default()
+            };
+            let system = TeamMessageSystem::new_with_transport(
+                config,
+                Arc::new(HookDispatcher::disabled()),
+                Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+                transport.clone(),
+            )
+            .unwrap();
+            let published = system
+                .publish_async("task", "task[1]{id}:task-1", Some("worker-a".to_owned()))
+                .await
+                .unwrap();
+            let calls = transport.calls.lock().unwrap();
+            let (routed_backend, routed_message, recipient) = calls.last().unwrap();
+            assert_eq!(*routed_backend, backend);
+            assert_eq!(routed_message.id, published.id);
+            assert_eq!(recipient.as_deref(), Some("worker-a"));
+        }
+        assert_eq!(transport.calls.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn received_message_ids_deduplicate_until_the_window_wraps() {
+        let mut config = TeamSystemConfig::default();
+        config.max_queue_depth = 3;
+        config.turn_inbox_limit = 3;
+        let system = system(config);
+
+        assert!(system.receive(team_message("id-a")).unwrap());
+        assert!(!system.receive(team_message("id-a")).unwrap());
+        assert!(system.receive(team_message("id-b")).unwrap());
+        assert!(system.receive(team_message("id-c")).unwrap());
+        assert!(system.receive(team_message("id-d")).unwrap());
+        assert!(system.receive(team_message("id-a")).unwrap());
+        assert!(!system.receive(team_message("id-a")).unwrap());
+
+        let queued = system.drain_for_turn(3).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["id-c", "id-d", "id-a"]
+        );
+    }
+
+    #[test]
+    fn received_echo_of_a_published_message_is_deduplicated() {
+        let system = system(TeamSystemConfig::default());
+        let published = system.publish("task", "task[1]{id}:task-1", None).unwrap();
+
+        assert!(!system.receive(published.clone()).unwrap());
+        let queued = system.drain_for_turn(1).unwrap();
+        assert_eq!(queued, [published]);
+    }
+
+    #[test]
+    fn rustls_transport_urls_validate_and_crypto_provider_is_available() {
+        let mut config = TeamSystemConfig::default();
+        config.mqtt.broker_url = "mqtts://broker.example:8883".to_owned();
+        config.mqtt.tls.enabled = true;
+        config.nats.servers = vec!["tls://broker.example:4222".to_owned()];
+        config.validate().unwrap();
+
+        ensure_rustls_crypto_provider().unwrap();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

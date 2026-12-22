@@ -34,6 +34,7 @@ use crate::{
     hooks::{
         HookConfig, HookContext, HookDecision, HookDispatcher, HookEvent, RecoveryDiagnostics,
     },
+    mcp::McpToolRouter,
     memory::{MemoryBackend, MemoryQuery, build_memory_from_config, config::MemorySystemConfig},
     permission::PermissionManager,
     prompt::PromptManager,
@@ -103,6 +104,7 @@ pub(crate) struct AgentRuntime {
     pub(crate) teams: Arc<TeamMessageSystem>,
     pub(crate) workers: Arc<crate::teams::worker::AutonomousWorkerManager>,
     pub(crate) worktrees: Arc<crate::teams::worktree::WorktreeManager>,
+    pub(crate) mcp: Arc<McpToolRouter>,
 }
 
 pub struct Agent {
@@ -277,6 +279,7 @@ impl Agent {
             Arc::clone(&hooks),
             Arc::clone(&permissions),
         )?);
+        let mcp = Arc::new(McpToolRouter::load("config/mcp.ron", Arc::clone(&hooks))?);
         if cron.is_enabled() {
             let _scheduler_task = cron.start();
         }
@@ -297,6 +300,7 @@ impl Agent {
             teams,
             workers,
             worktrees,
+            mcp,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -317,10 +321,11 @@ impl Agent {
         depth_limit: Option<usize>,
         allowed_tools: Vec<String>,
     ) -> Self {
-        let mut tools = ToolRegistry::with_permissions_and_hooks(
+        let mut tools = ToolRegistry::with_mcp(
             Arc::clone(&runtime.permissions),
             Arc::clone(&runtime.hooks),
             Arc::clone(&runtime.recovery),
+            Arc::clone(&runtime.mcp),
         );
         for tool in &allowed_tools {
             match tool.as_str() {
@@ -458,6 +463,26 @@ impl Agent {
             .lock()
             .map_err(|error| anyhow::anyhow!("Permission manager mutex is poisoned: {error}"))?
             .handle_command(command)
+    }
+
+    pub(crate) async fn handle_runtime_command(&self, command: &str) -> Result<Option<String>> {
+        match command.split_whitespace().next() {
+            Some("/mode") => {
+                let result = self.handle_permission_command(command)?;
+                Ok(Some(toon_table("mode_status", &["result"], &[result])))
+            }
+            Some("/tools") => {
+                self.tools.refresh_mcp_tools().await?;
+                Ok(Some(self.tools.summary_toon()?))
+            }
+            Some("/mcp") => {
+                self.tools.refresh_mcp_tools().await?;
+                Ok(Some(self.tools.mcp_summary_toon()?.unwrap_or_else(|| {
+                    toon_table("mcp_status", &["state"], &["disabled".to_owned()])
+                })))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(crate) async fn session_start(&self) {
@@ -716,11 +741,12 @@ impl Agent {
         messages: &mut Vec<ChatCompletionRequestMessage>,
         context_window_tokens: Option<u64>,
     ) -> Result<TurnOutcome> {
+        self.tools.refresh_mcp_tools().await?;
         let request = CreateChatCompletionRequestArgs::default()
             .model(&self.config.model)
             .messages(messages.clone())
             .temperature(self.config.temperature)
-            .tools(self.tools.openai_tools())
+            .tools(self.tools.openai_tools()?)
             .build()?;
 
         let mut provider_attempt = 0;

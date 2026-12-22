@@ -325,6 +325,44 @@ impl PermissionManager {
         )
     }
 
+    pub(crate) fn check_mcp(
+        &self,
+        tool_name: &str,
+        payload: &str,
+        risk: crate::mcp::McpRisk,
+        server_approved: bool,
+    ) -> (PermissionBehavior, String) {
+        if !server_approved {
+            return (
+                PermissionBehavior::Deny,
+                "MCP server is not in the explicit approval allowlist".to_owned(),
+            );
+        }
+        if risk != crate::mcp::McpRisk::Read
+            && (self.mode() == PermissionMode::Plan
+                || self
+                    .active_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.name == "strict"))
+        {
+            return (
+                PermissionBehavior::Deny,
+                "Strict and plan profiles block MCP Write and High risk tools".to_owned(),
+            );
+        }
+        let (behavior, reason) = self.check(tool_name, payload);
+        if risk == crate::mcp::McpRisk::Read
+            && behavior == PermissionBehavior::Deny
+            && reason == "Plan mode blocks tools that may change state"
+        {
+            return (
+                PermissionBehavior::Allow,
+                "Manifest-approved MCP Read tool allowed by strict/plan policy".to_owned(),
+            );
+        }
+        (behavior, reason)
+    }
+
     pub(crate) fn ask_user(&mut self, tool_name: &str, payload: &str) -> Result<bool> {
         let preview = truncate(payload, 200);
         let prompt = format!("[Permission] {tool_name}: {preview}");

@@ -6,6 +6,7 @@ mod context_window;
 pub mod cron;
 mod error_recovery;
 mod hooks;
+mod mcp;
 pub mod memory;
 mod permission;
 pub mod prompt;
@@ -99,10 +100,17 @@ async fn run_repl(agent: &Agent, config: &AgentRonConfig) -> Result<()> {
 
             if matches!(
                 prompt.split_whitespace().next(),
-                Some("/rules" | "/mode" | "/profile")
+                Some("/rules" | "/mode" | "/profile" | "/mcp" | "/tools")
             ) {
-                match agent.handle_permission_command(&prompt) {
-                    Ok(output) => println!("{output}"),
+                let output = match prompt.split_whitespace().next() {
+                    Some("/mode" | "/mcp" | "/tools") => {
+                        agent.handle_runtime_command(&prompt).await
+                    }
+                    _ => agent.handle_permission_command(&prompt).map(Some),
+                };
+                match output {
+                    Ok(Some(output)) => println!("{output}"),
+                    Ok(None) => {}
                     Err(error) => eprintln!("{error:#}"),
                 }
                 continue;

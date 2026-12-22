@@ -62,6 +62,9 @@ pub(crate) enum HookEvent {
     WorktreeLaneQuarantine,
     WorktreeLaneDirtyRetained,
     WorktreeLaneFailure,
+    McpServerConnected,
+    McpServerDisconnected,
+    McpServerQuarantined,
 }
 
 impl HookEvent {
@@ -124,6 +127,9 @@ impl HookEvent {
             Self::WorktreeLaneQuarantine => "WorktreeLaneQuarantine",
             Self::WorktreeLaneDirtyRetained => "WorktreeLaneDirtyRetained",
             Self::WorktreeLaneFailure => "WorktreeLaneFailure",
+            Self::McpServerConnected => "McpServerConnected",
+            Self::McpServerDisconnected => "McpServerDisconnected",
+            Self::McpServerQuarantined => "McpServerQuarantined",
         }
     }
 }
