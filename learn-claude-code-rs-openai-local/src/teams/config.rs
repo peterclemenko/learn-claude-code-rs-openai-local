@@ -389,12 +389,21 @@ impl TeamSystemConfig {
         {
             bail!("mqtt publish and subscribe topics must not be empty");
         }
-        validate_url("mqtt broker", &self.mqtt.broker_url, &["mqtt:", "mqtts:"])?;
+        validate_url("mqtt broker", &self.mqtt.broker_url, &["mqtt", "mqtts"])?;
+        if self.mqtt.tls.client_cert.is_some() != self.mqtt.tls.client_key.is_some() {
+            bail!("mqtt TLS client_cert and client_key must be set together");
+        }
+        if self.mqtt.tls.ca_cert.is_some()
+            || self.mqtt.tls.client_cert.is_some()
+            || self.mqtt.tls.client_key.is_some()
+        {
+            bail!("Custom MQTT certificates are not supported by the team transport");
+        }
         if self.nats.servers.is_empty() {
             bail!("nats servers must not be empty");
         }
         for server in &self.nats.servers {
-            validate_url("nats server", server, &["nats:", "tls:"])?;
+            validate_url("nats server", server, &["nats", "tls"])?;
         }
         if self.nats.subject_prefix.trim().is_empty() {
             bail!("nats subject_prefix must not be empty");
@@ -444,11 +453,11 @@ pub fn validate_a2a_peer(peer: &A2aPeer) -> Result<()> {
     if peer.name.trim().is_empty() {
         bail!("A2A peer name must not be empty");
     }
-    validate_url("A2A peer", &peer.url, &["http:", "https:"])?;
+    validate_url("A2A peer", &peer.url, &["http", "https"])?;
     if let Some(discovery) = peer.discovery_url.as_deref()
         && !discovery.trim().is_empty()
     {
-        validate_url("A2A discovery", discovery, &["http:", "https:"])?;
+        validate_url("A2A discovery", discovery, &["http", "https"])?;
     }
     Ok(())
 }
@@ -458,8 +467,16 @@ fn validate_url(label: &str, value: &str, schemes: &[&str]) -> Result<()> {
     if value.is_empty() {
         bail!("{label} URL must not be empty");
     }
-    if !schemes.iter().any(|scheme| value.starts_with(scheme)) {
-        bail!("{label} URL '{value}' uses an unsupported scheme");
+    let url = reqwest::Url::parse(value)
+        .with_context(|| format!("{label} URL '{value}' is malformed"))?;
+    if !schemes.contains(&url.scheme()) {
+        bail!(
+            "{label} URL '{value}' uses an unsupported scheme '{}'",
+            url.scheme()
+        );
+    }
+    if url.host_str().is_none() {
+        bail!("{label} URL '{value}' must include a host");
     }
     Ok(())
 }

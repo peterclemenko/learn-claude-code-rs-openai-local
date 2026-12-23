@@ -486,6 +486,33 @@ mod tests {
         }
     }
 
+    struct PublishCancellationNotice(tokio::sync::mpsc::UnboundedSender<()>);
+
+    impl Drop for PublishCancellationNotice {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    struct HangingPublishTransport {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        cancelled: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl TeamTransport for HangingPublishTransport {
+        async fn publish(
+            &self,
+            _config: &TeamSystemConfig,
+            _message: &TeamMessage,
+            _recipient: Option<&str>,
+        ) -> anyhow::Result<()> {
+            let _cancellation_notice = PublishCancellationNotice(self.cancelled.clone());
+            let _ = self.started.send(());
+            std::future::pending::<anyhow::Result<()>>().await
+        }
+    }
+
     fn unique_test_id() -> String {
         format!(
             "{}-{}",
@@ -852,6 +879,59 @@ mod tests {
             );
         }
         provider.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_bridge_timeout_keeps_local_fallback_and_does_not_switch_backend() {
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancelled_tx, mut cancelled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let teams = teams_with_transport(
+            TeamSystemConfig {
+                backend: TransportBackend::Mqtt,
+                ..Default::default()
+            },
+            Arc::new(HangingPublishTransport {
+                started: started_tx,
+                cancelled: cancelled_tx,
+            }),
+        );
+        register_worktree_bridge(
+            WorktreeBridgeConfig {
+                enabled: true,
+                host_id: "timeout-host".to_owned(),
+                publish_timeout_ms: 500,
+                max_retries: 0,
+                retry_delay_ms: 0,
+                ..Default::default()
+            },
+            &hooks,
+            Arc::clone(&teams),
+        )
+        .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            hooks.dispatch(summary_context()),
+        )
+        .await
+        .expect("hook dispatch waited for remote transport");
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("bridge worker did not begin remote publish")
+            .expect("bridge worker stopped before remote publish");
+        tokio::time::timeout(Duration::from_secs(2), cancelled_rx.recv())
+            .await
+            .expect("remote publish was not cancelled by its timeout")
+            .expect("remote transport cancellation signal was dropped");
+
+        assert_eq!(
+            teams.transport_status().unwrap().backend,
+            TransportBackend::Mqtt
+        );
+        let local_fallback = teams.drain_for_turn(1).unwrap();
+        assert_eq!(local_fallback.len(), 1);
+        assert_redacted_bridge_message(&local_fallback[0]);
     }
 
     #[tokio::test]

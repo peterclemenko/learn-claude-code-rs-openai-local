@@ -353,6 +353,13 @@ impl Default for ErrorRecoveryEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
     use opentelemetry::Value;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
@@ -360,13 +367,107 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     use super::*;
-    use crate::hooks::{HookConfig, HookDispatcher};
+    use crate::{
+        hooks::{
+            HookConfig, HookDispatcher, HookEvent, RecoveryDiagnostics,
+            config::{FailureMode, HookBackend, HookMatcher, HookRule},
+            dispatcher::{NativeHook, NativeHookRegistry},
+            runner::HookResponse,
+        },
+        permission::{PermissionBehavior, PermissionManager},
+        tasks::{
+            NaiveTaskSystem, TaskBackend, TaskCreateInput, TaskFilter, TaskSystemConfig,
+            hooked_backend,
+        },
+    };
 
     fn attribute<'a>(span: &'a SpanData, name: &str) -> Option<&'a Value> {
         span.attributes
             .iter()
             .find(|attribute| attribute.key.as_str() == name)
             .map(|attribute| &attribute.value)
+    }
+
+    struct RecoveryStateQueryHook {
+        backend: Arc<Mutex<Option<Arc<dyn TaskBackend>>>>,
+        permissions: Arc<Mutex<PermissionManager>>,
+        observations: Arc<Mutex<Vec<(String, u32, PermissionBehavior)>>>,
+    }
+
+    #[async_trait]
+    impl NativeHook for RecoveryStateQueryHook {
+        async fn execute(
+            &self,
+            context: crate::hooks::HookContext,
+        ) -> anyhow::Result<HookResponse> {
+            let backend = self.backend.lock().unwrap().clone().unwrap();
+            backend.list_tasks(TaskFilter::default()).await?;
+
+            let attempt = context
+                .recovery
+                .as_ref()
+                .map_or(0, |diagnostic| diagnostic.attempt);
+            let permission = {
+                let mut manager = self.permissions.lock().unwrap();
+                let permission = manager.check("todo_write", "{}").0;
+                if context.event == HookEvent::Recovery.as_name() && attempt == 1 {
+                    manager.handle_command("/mode plan")?;
+                }
+                permission
+            };
+            self.observations
+                .lock()
+                .unwrap()
+                .push((context.event, attempt, permission));
+            Ok(HookResponse::default())
+        }
+    }
+
+    fn assert_recovery_attributes(span: &SpanData, attempt: u32, event: Option<&str>) {
+        let diagnostic_names = [
+            "error.kind",
+            "error.recoverable",
+            "recovery.action",
+            "recovery.attempt",
+            "recovery.outcome",
+        ];
+        let mut expected_names = BTreeSet::from(diagnostic_names);
+        if event.is_some() {
+            expected_names.insert("hook.event");
+        }
+        let actual_names = span
+            .attributes
+            .iter()
+            .map(|attribute| attribute.key.as_str())
+            .filter(|name| diagnostic_names.contains(name) || *name == "hook.event")
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual_names, expected_names);
+        assert!(matches!(
+            attribute(span, "error.kind"),
+            Some(Value::String(value)) if value.as_str() == "provider"
+        ));
+        assert!(matches!(
+            attribute(span, "error.recoverable"),
+            Some(Value::Bool(true))
+        ));
+        assert!(matches!(
+            attribute(span, "recovery.action"),
+            Some(Value::String(value)) if value.as_str() == "retry"
+        ));
+        assert!(matches!(
+            attribute(span, "recovery.attempt"),
+            Some(Value::I64(value)) if *value == i64::from(attempt)
+        ));
+        assert!(matches!(
+            attribute(span, "recovery.outcome"),
+            Some(Value::String(value)) if value.as_str() == "retrying"
+        ));
+        if let Some(event) = event {
+            assert!(matches!(
+                attribute(span, "hook.event"),
+                Some(Value::String(value)) if value.as_str() == event
+            ));
+        }
     }
 
     #[test]
@@ -567,5 +668,154 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn otel_retries_requery_permissions_and_hooks_can_read_backend_without_deadlock() {
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("otel-recovery-reentrant")),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let mut task_config = TaskSystemConfig::default();
+        task_config.storage_dir = directory.path().join("tasks");
+        let raw_backend = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
+        let permissions = Arc::new(Mutex::new(PermissionManager::allow_all_for_tests()));
+        permissions
+            .lock()
+            .unwrap()
+            .handle_command("/mode default")
+            .unwrap();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let backend_slot = Arc::new(Mutex::new(None));
+
+        let mut native = NativeHookRegistry::default();
+        native.register(
+            "query-recovery-state",
+            RecoveryStateQueryHook {
+                backend: Arc::clone(&backend_slot),
+                permissions: Arc::clone(&permissions),
+                observations: Arc::clone(&observations),
+            },
+        );
+        let hooks = Arc::new(
+            HookDispatcher::from_config(HookConfig {
+                rules: [
+                    ("task-query", HookEvent::TaskCreated),
+                    ("error-query", HookEvent::Error),
+                    ("recovery-query", HookEvent::Recovery),
+                ]
+                .into_iter()
+                .map(|(id, event)| HookRule {
+                    id: id.to_owned(),
+                    name: "Re-entrant state query".to_owned(),
+                    event,
+                    matcher: HookMatcher::All,
+                    timeout_ms: 2_000,
+                    failure_mode: FailureMode::FailClosed,
+                    backend: HookBackend::Native {
+                        name: "query-recovery-state".to_owned(),
+                    },
+                })
+                .collect(),
+            })
+            .with_native(native),
+        );
+        let backend: Arc<dyn TaskBackend> = hooked_backend(raw_backend, Arc::clone(&hooks));
+        *backend_slot.lock().unwrap() = Some(Arc::clone(&backend));
+        let engine = ErrorRecoveryEngine::default();
+
+        let operations = async {
+            backend
+                .create_task(TaskCreateInput {
+                    subject: "recovery query fixture".to_owned(),
+                    ..Default::default()
+                })
+                .await?;
+
+            for attempt in 1..=2 {
+                let action = engine.provider_action(ErrorKind::Provider, attempt);
+                anyhow::ensure!(action == RecoveryAction::Retry);
+                let diagnostic = RecoveryDiagnostics {
+                    error_kind: ErrorKind::Provider.as_str().to_owned(),
+                    recoverable: true,
+                    recovery_action: action.as_str().to_owned(),
+                    attempt,
+                    outcome: action.outcome().to_owned(),
+                    message: format!("temporary provider failure {attempt}"),
+                    context_toon: format!("recovery_context[1]{{attempt}}:{attempt}"),
+                };
+                engine
+                    .notify(&hooks, HookEvent::Error, None, diagnostic.clone())
+                    .await;
+                engine
+                    .notify(&hooks, HookEvent::Recovery, None, diagnostic)
+                    .await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            operations.with_subscriber(subscriber),
+        )
+        .await
+        .expect("recovery hook deadlocked while querying TaskBackend or PermissionManager")
+        .unwrap();
+
+        assert_eq!(
+            *observations.lock().unwrap(),
+            vec![
+                ("TaskCreated".to_owned(), 0, PermissionBehavior::Allow),
+                ("Error".to_owned(), 1, PermissionBehavior::Allow),
+                ("Recovery".to_owned(), 1, PermissionBehavior::Allow),
+                ("Error".to_owned(), 2, PermissionBehavior::Deny),
+                ("Recovery".to_owned(), 2, PermissionBehavior::Deny),
+            ],
+            "each retry must re-read the current permission policy"
+        );
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        provider.shutdown().unwrap();
+        let recovery_spans = spans
+            .iter()
+            .filter(|span| span.name.as_ref() == "error.recovery")
+            .collect::<Vec<_>>();
+        assert_eq!(recovery_spans.len(), 4);
+        for span in recovery_spans {
+            let attempt = match attribute(span, "recovery.attempt") {
+                Some(Value::I64(attempt)) => u32::try_from(*attempt).unwrap(),
+                value => panic!("unexpected recovery attempt attribute: {value:?}"),
+            };
+            assert!(matches!(attempt, 1 | 2));
+            assert_recovery_attributes(span, attempt, None);
+        }
+        let hook_spans = spans
+            .iter()
+            .filter(|span| {
+                span.name.as_ref() == "hook.dispatch"
+                    && matches!(
+                        attribute(span, "hook.event"),
+                        Some(Value::String(value))
+                            if matches!(value.as_str(), "Error" | "Recovery")
+                    )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hook_spans.len(), 4);
+        for span in hook_spans {
+            let event = match attribute(span, "hook.event") {
+                Some(Value::String(event)) => event.as_str(),
+                value => panic!("unexpected hook event attribute: {value:?}"),
+            };
+            let attempt = match attribute(span, "recovery.attempt") {
+                Some(Value::I64(attempt)) => u32::try_from(*attempt).unwrap(),
+                value => panic!("unexpected hook recovery attempt attribute: {value:?}"),
+            };
+            assert_recovery_attributes(span, attempt, Some(event));
+        }
     }
 }

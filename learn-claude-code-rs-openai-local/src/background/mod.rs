@@ -12,6 +12,8 @@ mod tests {
         },
     };
     use async_trait::async_trait;
+    use tokio::sync::{Barrier, Notify, oneshot};
+    use tokio_util::sync::CancellationToken;
 
     fn test_manager(
         max_concurrent_jobs: usize,
@@ -149,6 +151,215 @@ mod tests {
         let cancelled = wait_until_terminal(&manager, &job.id).await;
         assert_eq!(cancelled.status, BackgroundJobStatus::Cancelled);
         assert!(!manager.cancel_background(&job.id).await.unwrap());
+    }
+
+    struct BlockingSpawnHook {
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+        blocked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl NativeHook for BlockingSpawnHook {
+        async fn execute(&self, context: HookContext) -> anyhow::Result<HookResponse> {
+            if context.event == HookEvent::BackgroundSpawned.as_name()
+                && !self.blocked.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.gate.notified().await;
+            }
+            Ok(HookResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_spawn_during_hook_reaps_job_and_releases_capacity() {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut native = NativeHookRegistry::default();
+        native.register(
+            "blocking-spawn",
+            BlockingSpawnHook {
+                entered: Arc::clone(&entered),
+                gate,
+                blocked,
+            },
+        );
+        let hooks = Arc::new(
+            HookDispatcher::from_config(HookConfig {
+                rules: vec![HookRule {
+                    id: "block-spawn-hook".to_owned(),
+                    name: "Block background spawn hook".to_owned(),
+                    event: HookEvent::BackgroundSpawned,
+                    matcher: HookMatcher::All,
+                    timeout_ms: 30_000,
+                    failure_mode: FailureMode::FailClosed,
+                    backend: HookBackend::Native {
+                        name: "blocking-spawn".to_owned(),
+                    },
+                }],
+            })
+            .with_native(native),
+        );
+        let manager = Arc::new(
+            BackgroundManager::with_hooks(
+                BackgroundConfig {
+                    max_concurrent_jobs: 1,
+                    ..BackgroundConfig::default()
+                },
+                hooks,
+            )
+            .unwrap(),
+        );
+        let cancellation = CancellationToken::new();
+
+        {
+            let spawn = manager.spawn_background("sleep 30");
+            tokio::pin!(spawn);
+            tokio::select! {
+                _ = entered.notified() => {}
+                result = &mut spawn => panic!("spawn returned before its hook gate: {result:?}"),
+            }
+            cancellation.cancel();
+            tokio::select! {
+                _ = cancellation.cancelled() => {}
+                result = &mut spawn => panic!("cancelled spawn unexpectedly returned: {result:?}"),
+            }
+        }
+
+        let running = manager.list_background().unwrap();
+        assert_eq!(running.len(), 1);
+        let cancelled = wait_until_terminal(&manager, &running[0].id).await;
+        assert_eq!(cancelled.status, BackgroundJobStatus::Cancelled);
+        {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.active_jobs, 0);
+            assert_eq!(state.reserved_jobs, 0);
+            assert!(state.jobs[&cancelled.id].cancel.is_none());
+        }
+
+        let replacement = manager
+            .spawn_background("printf 'capacity-released'")
+            .await
+            .unwrap();
+        let replacement = wait_until_terminal(&manager, &replacement.id).await;
+        assert_eq!(replacement.status, BackgroundJobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn dropping_job_observer_does_not_orphan_worker_or_state() {
+        let manager = test_manager(1, 10, 1024);
+        let (job_id_tx, job_id_rx) = oneshot::channel();
+        let observer_manager = Arc::clone(&manager);
+        let observer = tokio::spawn(async move {
+            let job = observer_manager
+                .spawn_background("sleep 0.1; printf 'observer-dropped'")
+                .await
+                .unwrap();
+            let _ = job_id_tx.send(job.id);
+            std::future::pending::<()>().await;
+        });
+        let job_id = tokio::time::timeout(Duration::from_secs(2), job_id_rx)
+            .await
+            .expect("background job was not started")
+            .unwrap();
+
+        observer.abort();
+        assert!(observer.await.unwrap_err().is_cancelled());
+        let finished = wait_until_terminal(&manager, &job_id).await;
+        assert_eq!(finished.status, BackgroundJobStatus::Completed);
+        assert_eq!(finished.stdout, "observer-dropped");
+        assert_eq!(manager.inner.state.lock().unwrap().active_jobs, 0);
+
+        let next = manager.spawn_background("printf 'next-job'").await.unwrap();
+        assert_eq!(
+            wait_until_terminal(&manager, &next.id).await.status,
+            BackgroundJobStatus::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn saturated_job_capacity_returns_backpressure_errors_without_panicking() {
+        let manager = test_manager(1, 10, 1024);
+        let active = manager.spawn_background("sleep 30").await.unwrap();
+        let contenders = 8;
+        let barrier = Arc::new(Barrier::new(contenders + 1));
+        let mut tasks = Vec::new();
+        for _ in 0..contenders {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.spawn_background("sleep 30").await
+            }));
+        }
+        barrier.wait().await;
+        for task in tasks {
+            let result = task.await.expect("contending spawn task panicked");
+            assert!(result.is_err(), "capacity saturation must reject the spawn");
+        }
+        {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.active_jobs, 1);
+            assert_eq!(state.reserved_jobs, 0);
+            assert_eq!(state.jobs.len(), 1);
+        }
+
+        assert!(manager.cancel_background(&active.id).await.unwrap());
+        assert_eq!(
+            wait_until_terminal(&manager, &active.id).await.status,
+            BackgroundJobStatus::Cancelled
+        );
+        let replacement = manager
+            .spawn_background("printf 'after-backpressure'")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_until_terminal(&manager, &replacement.id).await.status,
+            BackgroundJobStatus::Completed
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_blocking_work_keeps_background_runtime_responsive() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocking = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("blocking task did not start")
+            .unwrap();
+
+        let manager = test_manager(1, 10, 1024);
+        let heartbeat = tokio::spawn(async {
+            tokio::task::yield_now().await;
+        });
+        let heartbeat_result = tokio::time::timeout(Duration::from_secs(2), heartbeat).await;
+        let job_result = tokio::time::timeout(Duration::from_secs(2), async {
+            let job = manager
+                .spawn_background("printf 'runtime-responsive'")
+                .await?;
+            Ok::<_, anyhow::Error>(wait_until_terminal(&manager, &job.id).await)
+        })
+        .await;
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), blocking)
+            .await
+            .expect("blocking task did not stop after release")
+            .unwrap();
+
+        heartbeat_result
+            .expect("runtime heartbeat stalled behind blocking work")
+            .expect("runtime heartbeat task panicked");
+        let completed = job_result
+            .expect("background process was not serviced while blocking work ran")
+            .expect("background process failed");
+        assert_eq!(completed.status, BackgroundJobStatus::Completed);
+        assert_eq!(completed.stdout, "runtime-responsive");
     }
 
     #[tokio::test]
@@ -847,6 +1058,7 @@ impl BackgroundManager {
             output_truncated: false,
         };
         let (cancel, cancel_rx) = oneshot::channel();
+        let (start, start_rx) = oneshot::channel();
         {
             let mut state = self.lock_state("spawn")?;
             if state.reserved_jobs == 0 {
@@ -863,8 +1075,6 @@ impl BackgroundManager {
                 },
             );
         }
-        self.dispatch_lifecycle(HookEvent::BackgroundSpawned, &job, "spawn")
-            .await;
         let parent = tracing::Span::current();
         let worker_span = tracing::info_span!(
             parent: &parent,
@@ -893,6 +1103,7 @@ impl BackgroundManager {
                 stdout,
                 stderr,
                 cancel_rx,
+                start_rx,
                 timeout,
                 max_output_bytes,
                 worker_span.clone(),
@@ -900,6 +1111,9 @@ impl BackgroundManager {
             .instrument(worker_span)
             .with_subscriber(subscriber),
         );
+        self.dispatch_lifecycle(HookEvent::BackgroundSpawned, &job, "spawn")
+            .await;
+        let _ = start.send(());
         let duration_ms = elapsed_ms(started_at);
         tracing::Span::current().record("bg.duration_ms", duration_ms);
         tracing::Span::current().record("bg.status", "running");
@@ -1156,6 +1370,7 @@ async fn run_background_job(
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     mut cancel: oneshot::Receiver<()>,
+    mut start: oneshot::Receiver<()>,
     timeout: Duration,
     max_output_bytes: usize,
     worker_span: tracing::Span,
@@ -1171,10 +1386,23 @@ async fn run_background_job(
     let mut timed_out = false;
     let mut cancelled = false;
     let process_result = tokio::select! {
-        result = child.wait() => result.context("Failed to wait for background command"),
-        _ = tokio::time::sleep(timeout) => {
-            timed_out = true;
-            terminate_child_tree(&mut child).await
+        started = &mut start => {
+            if started.is_ok() {
+                tokio::select! {
+                    result = child.wait() => result.context("Failed to wait for background command"),
+                    _ = tokio::time::sleep(timeout) => {
+                        timed_out = true;
+                        terminate_child_tree(&mut child).await
+                    }
+                    _ = &mut cancel => {
+                        cancelled = true;
+                        terminate_child_tree(&mut child).await
+                    }
+                }
+            } else {
+                cancelled = true;
+                terminate_child_tree(&mut child).await
+            }
         }
         _ = &mut cancel => {
             cancelled = true;

@@ -34,6 +34,8 @@ use crate::{
     permission::{PermissionBehavior, PermissionManager},
 };
 
+const MAX_TEAM_MESSAGE_PAYLOAD_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 pub struct TransportConfigPatch {
     #[serde(default)]
@@ -77,6 +79,7 @@ pub struct TeamMessage {
     pub sender_id: String,
     pub sender_role: String,
     pub recipient: Option<String>,
+    /// TOON payload, capped at 65,536 UTF-8 bytes by the publish and receive APIs.
     pub payload_toon: String,
     pub trace_id: String,
     pub span_id: String,
@@ -139,6 +142,16 @@ impl MessageIdWindow {
         self.ids.push_back(id);
         true
     }
+}
+
+fn validate_payload_toon(payload: &str) -> Result<()> {
+    if payload.len() > MAX_TEAM_MESSAGE_PAYLOAD_BYTES {
+        bail!(
+            "Team message TOON payload exceeds the {}-byte limit",
+            MAX_TEAM_MESSAGE_PAYLOAD_BYTES
+        );
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -520,6 +533,7 @@ impl TeamMessageSystem {
         if kind.trim().is_empty() {
             bail!("Team message kind must not be empty");
         }
+        validate_payload_toon(payload_toon)?;
         let mut state = self.lock_state()?;
         let sequence = self.message_sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let trace = current_trace_ids();
@@ -593,7 +607,8 @@ impl TeamMessageSystem {
     /// Returns `true` when the envelope is queued and `false` when it is a
     /// duplicate within the window. The window uses the configured inbox
     /// capacity so old IDs become admissible again after enough unique
-    /// messages have passed through it.
+    /// messages have passed through it. Payloads over 65,536 UTF-8 bytes are
+    /// rejected before changing the inbox or deduplication window.
     #[instrument(
         name = "team.message.receive",
         skip(self, message),
@@ -603,6 +618,7 @@ impl TeamMessageSystem {
         if message.id.trim().is_empty() {
             bail!("Received team message ID must not be empty");
         }
+        validate_payload_toon(&message.payload_toon)?;
         let mut state = self.lock_state()?;
         if !state.message_ids.insert(message.id.clone()) {
             tracing::Span::current().record("msg.outcome", "duplicate");
@@ -1167,6 +1183,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn otel_transport_ron_rejects_malformed_brokers_and_unsupported_tls() {
+        crate::test_telemetry::run_test_case(
+            "teams::tests::otel_transport_ron_rejects_malformed_brokers_and_unsupported_tls",
+            || {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("teams.ron");
+                let mut malformed = Vec::new();
+
+                let mut config = TeamSystemConfig::default();
+                config.mqtt.broker_url = "mqtt://".to_owned();
+                malformed.push((config, "mqtt broker URL 'mqtt://' must include a host"));
+
+                let mut config = TeamSystemConfig::default();
+                config.nats.servers = vec!["tls://".to_owned()];
+                malformed.push((config, "nats server URL 'tls://' must include a host"));
+
+                let mut config = TeamSystemConfig::default();
+                config.mqtt.tls.ca_cert = Some("ca.pem".to_owned());
+                malformed.push((
+                    config,
+                    "Custom MQTT certificates are not supported by the team transport",
+                ));
+
+                let mut config = TeamSystemConfig::default();
+                config.mqtt.tls.client_cert = Some("client.pem".to_owned());
+                malformed.push((
+                    config,
+                    "mqtt TLS client_cert and client_key must be set together",
+                ));
+
+                for (config, expected_error) in malformed {
+                    std::fs::write(&path, ron::ser::to_string(&config).unwrap()).unwrap();
+                    let error = TeamSystemConfig::load(&path).unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains(expected_error),
+                        "expected {expected_error:?}, got {error:#}"
+                    );
+                }
+
+                let mut rustls_config = TeamSystemConfig::default();
+                rustls_config.mqtt.broker_url = "mqtts://broker.example:8883".to_owned();
+                rustls_config.mqtt.tls.enabled = true;
+                rustls_config.nats.servers = vec!["tls://broker.example:4222".to_owned()];
+                std::fs::write(&path, ron::ser::to_string(&rustls_config).unwrap()).unwrap();
+                assert_eq!(TeamSystemConfig::load(&path).unwrap(), rustls_config);
+            },
+        );
+    }
+
     #[tokio::test]
     async fn team_publish_routes_all_backends_through_transport_seam() {
         let transport = Arc::new(RecordingTransport::default());
@@ -1200,29 +1266,105 @@ mod tests {
         assert_eq!(transport.calls.lock().unwrap().len(), 4);
     }
 
+    #[tokio::test]
+    async fn team_payload_limit_rejects_before_queue_or_transport_on_all_backends() {
+        crate::test_telemetry::run_async_test_case(
+            "teams::tests::team_payload_limit_rejects_before_queue_or_transport_on_all_backends",
+            async {
+                let transport = Arc::new(RecordingTransport::default());
+                let oversized = "x".repeat(MAX_TEAM_MESSAGE_PAYLOAD_BYTES + 1);
+                for backend in [
+                    TransportBackend::Naive,
+                    TransportBackend::Mqtt,
+                    TransportBackend::Nats,
+                    TransportBackend::A2a,
+                ] {
+                    let config = TeamSystemConfig {
+                        backend,
+                        ..TeamSystemConfig::default()
+                    };
+                    let system = TeamMessageSystem::new_with_transport(
+                        config,
+                        Arc::new(HookDispatcher::disabled()),
+                        Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+                        transport.clone(),
+                    )
+                    .unwrap();
+                    let error = system
+                        .publish_async("task", &oversized, None)
+                        .await
+                        .unwrap_err();
+                    assert!(error.to_string().contains("65536-byte limit"));
+                    assert_eq!(system.transport_status().unwrap().queue_depth, 0);
+
+                    let mut incoming = team_message(&format!("oversized-{backend:?}"));
+                    incoming.payload_toon = oversized.clone();
+                    assert!(system.receive(incoming.clone()).is_err());
+                    assert_eq!(system.transport_status().unwrap().queue_depth, 0);
+
+                    incoming.payload_toon = "task[1]{id}:accepted".to_owned();
+                    assert!(system.receive(incoming.clone()).unwrap());
+                    assert!(!system.receive(incoming).unwrap());
+                }
+                assert!(transport.calls.lock().unwrap().is_empty());
+
+                let system = system(TeamSystemConfig::default());
+                let at_limit = "x".repeat(MAX_TEAM_MESSAGE_PAYLOAD_BYTES);
+                let message = system.publish("task", &at_limit, None).unwrap();
+                assert_eq!(message.payload_toon.len(), MAX_TEAM_MESSAGE_PAYLOAD_BYTES);
+                let multibyte_oversized =
+                    "é".repeat(MAX_TEAM_MESSAGE_PAYLOAD_BYTES / "é".len() + 1);
+                assert_eq!(
+                    multibyte_oversized.len(),
+                    MAX_TEAM_MESSAGE_PAYLOAD_BYTES + "é".len()
+                );
+                assert!(
+                    system
+                        .publish("task", &multibyte_oversized, None)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("65536-byte limit")
+                );
+                assert_eq!(system.transport_status().unwrap().queue_depth, 1);
+            },
+        )
+        .await;
+    }
+
     #[test]
     fn received_message_ids_deduplicate_until_the_window_wraps() {
-        let mut config = TeamSystemConfig::default();
-        config.max_queue_depth = 3;
-        config.turn_inbox_limit = 3;
-        let system = system(config);
+        for backend in [
+            TransportBackend::Naive,
+            TransportBackend::Mqtt,
+            TransportBackend::Nats,
+            TransportBackend::A2a,
+        ] {
+            let config = TeamSystemConfig {
+                backend,
+                max_queue_depth: 3,
+                turn_inbox_limit: 3,
+                ..TeamSystemConfig::default()
+            };
+            let system = system(config);
 
-        assert!(system.receive(team_message("id-a")).unwrap());
-        assert!(!system.receive(team_message("id-a")).unwrap());
-        assert!(system.receive(team_message("id-b")).unwrap());
-        assert!(system.receive(team_message("id-c")).unwrap());
-        assert!(system.receive(team_message("id-d")).unwrap());
-        assert!(system.receive(team_message("id-a")).unwrap());
-        assert!(!system.receive(team_message("id-a")).unwrap());
+            assert!(system.receive(team_message("id-a")).unwrap());
+            assert!(!system.receive(team_message("id-a")).unwrap());
+            assert!(system.receive(team_message("id-b")).unwrap());
+            assert!(system.receive(team_message("id-c")).unwrap());
+            assert!(system.receive(team_message("id-d")).unwrap());
+            assert!(system.receive(team_message("id-a")).unwrap());
+            assert!(!system.receive(team_message("id-a")).unwrap());
 
-        let queued = system.drain_for_turn(3).unwrap();
-        assert_eq!(
-            queued
-                .iter()
-                .map(|message| message.id.as_str())
-                .collect::<Vec<_>>(),
-            ["id-c", "id-d", "id-a"]
-        );
+            let queued = system.drain_for_turn(3).unwrap();
+            assert_eq!(
+                queued
+                    .iter()
+                    .map(|message| message.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["id-c", "id-d", "id-a"],
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@
     max_concurrent_jobs: 4,
     max_jobs: 100,
     misfire_policy: Skip,
+    overlap_policy: Skip,
+    max_queued_runs: 100,
     default_timeout_secs: 300,
     persist_state_path: "config/cron.state.ron",
     jobs: [],

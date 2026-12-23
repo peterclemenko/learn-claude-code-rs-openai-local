@@ -18,7 +18,7 @@ use tracing::{Instrument, instrument};
 
 use crate::hooks::{HookContext, HookDispatcher, HookEvent};
 
-use config::{CronConfig, MisfirePolicy};
+use config::{CronConfig, MisfirePolicy, OverlapPolicy};
 
 /// A scheduled execution target.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -44,7 +44,7 @@ mod otel_cron_tests {
     };
 
     use async_trait::async_trait;
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use tracing::instrument::WithSubscriber;
@@ -92,6 +92,71 @@ mod otel_cron_tests {
         async fn execute(&self, _action: &CronAction, _timeout_secs: u64) -> Result<String> {
             bail!("deterministic executor failure")
         }
+    }
+
+    struct ImmediateExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl CronJobExecutor for ImmediateExecutor {
+        async fn execute(&self, _action: &CronAction, _timeout_secs: u64) -> Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("ok".to_owned())
+        }
+    }
+
+    struct FirstRunGateExecutor {
+        calls: Arc<AtomicUsize>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl CronJobExecutor for FirstRunGateExecutor {
+        async fn execute(&self, _action: &CronAction, _timeout_secs: u64) -> Result<String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok("ok".to_owned())
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestClock(Arc<std::sync::Mutex<DateTime<Utc>>>);
+
+    impl TestClock {
+        fn new(now: DateTime<Utc>) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(now)))
+        }
+
+        fn set(&self, now: DateTime<Utc>) {
+            *self.0.lock().unwrap() = now;
+        }
+
+        fn clock(&self) -> Arc<CronClock> {
+            let clock = self.clone();
+            Arc::new(move || clock.0.lock().unwrap().clone())
+        }
+    }
+
+    fn controlled_scheduler(
+        clock: &TestClock,
+        mut config: CronConfig,
+    ) -> (CronScheduler, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        config.persist_state_path = directory.path().join("cron.state.ron");
+        let scheduler =
+            CronScheduler::with_clock(config, Arc::new(HookDispatcher::disabled()), clock.clock())
+                .unwrap();
+        (scheduler, directory)
+    }
+
+    fn fixed_time() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     #[derive(Clone, Default)]
@@ -246,6 +311,179 @@ mod otel_cron_tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn controlled_clock_applies_misfire_policies_once_per_due_occurrence() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::controlled_clock_applies_misfire_policies_once_per_due_occurrence",
+            async {
+                let start = fixed_time();
+                for (policy, expected_runs) in [
+                    (MisfirePolicy::Skip, 0),
+                    (MisfirePolicy::RunOnce, 1),
+                    (MisfirePolicy::CatchUpBounded, 1),
+                ] {
+                    let clock = TestClock::new(start);
+                    let (scheduler, _directory) = controlled_scheduler(
+                        &clock,
+                        CronConfig {
+                            tick_interval_ms: 1000,
+                            misfire_policy: policy,
+                            ..CronConfig::default()
+                        },
+                    );
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    scheduler.set_executor(Arc::new(ImmediateExecutor {
+                        calls: Arc::clone(&calls),
+                    }));
+                    scheduler
+                        .create_job(
+                            format!("misfire-{policy:?}"),
+                            "Missed occurrence".to_owned(),
+                            ScheduleSpec::Interval { seconds: 1 },
+                            true,
+                            "UTC".to_owned(),
+                            Some(5),
+                            CronAction::Noop,
+                        )
+                        .unwrap();
+
+                    clock.set(start + chrono::Duration::seconds(10));
+                    scheduler.tick().await.unwrap();
+
+                    let job = scheduler
+                        .get_job(&format!("misfire-{policy:?}"))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(calls.load(Ordering::SeqCst), expected_runs);
+                    assert_eq!(job.run_count, u64::try_from(expected_runs).unwrap());
+                    if policy == MisfirePolicy::Skip {
+                        assert_eq!(job.misfire_count, 1);
+                        assert!(
+                            job.next_run_at.unwrap() > rfc3339(clock.0.lock().unwrap().clone())
+                        );
+                    } else {
+                        assert_eq!(job.misfire_count, 0);
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn overlap_skip_and_bounded_coalescing_queue_are_deterministic() {
+        crate::test_telemetry::run_async_test_case(
+            "cron::overlap_skip_and_bounded_coalescing_queue_are_deterministic",
+            async {
+                let clock = TestClock::new(fixed_time());
+                let (skip_scheduler, _skip_directory) = controlled_scheduler(
+                    &clock,
+                    CronConfig {
+                        max_concurrent_jobs: 1,
+                        overlap_policy: OverlapPolicy::Skip,
+                        ..CronConfig::default()
+                    },
+                );
+                let skip_gate = Arc::new(FirstRunGateExecutor {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    started: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                });
+                skip_scheduler.set_executor(skip_gate.clone());
+                skip_scheduler
+                    .create_job(
+                        "skip".to_owned(),
+                        "Skip overlap".to_owned(),
+                        ScheduleSpec::Interval { seconds: 60 },
+                        true,
+                        "UTC".to_owned(),
+                        Some(5),
+                        CronAction::Noop,
+                    )
+                    .unwrap();
+                let scheduler_for_first = skip_scheduler.clone();
+                let first =
+                    tokio::spawn(async move { scheduler_for_first.trigger_now("skip").await });
+                skip_gate.started.notified().await;
+                let overlap = skip_scheduler.trigger_now("skip").await.unwrap();
+                assert_eq!(overlap.status, "skipped");
+                skip_gate.release.notify_one();
+                assert_eq!(first.await.unwrap().unwrap().status, "completed");
+                assert_eq!(skip_gate.calls.load(Ordering::SeqCst), 1);
+
+                let (queue_scheduler, _queue_directory) = controlled_scheduler(
+                    &clock,
+                    CronConfig {
+                        max_concurrent_jobs: 1,
+                        overlap_policy: OverlapPolicy::Queue,
+                        max_queued_runs: 5,
+                        ..CronConfig::default()
+                    },
+                );
+                let queue_gate = Arc::new(FirstRunGateExecutor {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    started: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                });
+                queue_scheduler.set_executor(queue_gate.clone());
+                for index in 0..7 {
+                    queue_scheduler
+                        .create_job(
+                            format!("queue-{index}"),
+                            format!("Queued job {index}"),
+                            ScheduleSpec::Interval { seconds: 60 },
+                            true,
+                            "UTC".to_owned(),
+                            Some(5),
+                            CronAction::Noop,
+                        )
+                        .unwrap();
+                }
+
+                let scheduler_for_first = queue_scheduler.clone();
+                let first =
+                    tokio::spawn(async move { scheduler_for_first.trigger_now("queue-0").await });
+                queue_gate.started.notified().await;
+                for index in 1..=5 {
+                    let notification = queue_scheduler
+                        .trigger_now(&format!("queue-{index}"))
+                        .await
+                        .unwrap();
+                    assert_eq!(notification.status, "queued");
+                }
+                let coalesced = queue_scheduler.trigger_now("queue-1").await.unwrap();
+                assert_eq!(coalesced.status, "queued");
+                assert!(coalesced.message.contains("coalesced"));
+                let overflow = queue_scheduler.trigger_now("queue-6").await.unwrap();
+                assert_eq!(overflow.status, "skipped");
+                assert!(overflow.message.contains("queue is full"));
+
+                queue_gate.release.notify_one();
+                assert_eq!(first.await.unwrap().unwrap().status, "completed");
+                assert_eq!(queue_gate.calls.load(Ordering::SeqCst), 6);
+                for index in 0..6 {
+                    assert_eq!(
+                        queue_scheduler
+                            .get_job(&format!("queue-{index}"))
+                            .unwrap()
+                            .unwrap()
+                            .run_count,
+                        1
+                    );
+                }
+                assert_eq!(
+                    queue_scheduler
+                        .get_job("queue-6")
+                        .unwrap()
+                        .unwrap()
+                        .run_count,
+                    0
+                );
+            },
+        )
+        .await;
+    }
+
     #[test]
     fn otel_cron_config_and_schedule_failure_modes_are_rejected() {
         run_test_case(
@@ -275,6 +513,11 @@ mod otel_cron_tests {
                         default_timeout_secs: 0,
                         ..CronConfig::default()
                     },
+                    CronConfig {
+                        overlap_policy: OverlapPolicy::Queue,
+                        max_queued_runs: 0,
+                        ..CronConfig::default()
+                    },
                 ] {
                     assert!(invalid.validate().is_err());
                 }
@@ -299,6 +542,26 @@ mod otel_cron_tests {
                     CronAction::BackgroundShell(String::new())
                         .validate()
                         .is_err()
+                );
+
+                let directory = tempfile::tempdir().unwrap();
+                let ron_path = directory.path().join("cron.ron");
+                let queued_config = CronConfig {
+                    overlap_policy: OverlapPolicy::Queue,
+                    max_queued_runs: 5,
+                    ..CronConfig::default()
+                };
+                std::fs::write(&ron_path, ron::ser::to_string(&queued_config).unwrap()).unwrap();
+                assert_eq!(
+                    CronConfig::load_or_default(&ron_path).unwrap(),
+                    queued_config
+                );
+
+                std::fs::write(&ron_path, "(overlap_policy: Queue, max_queued_runs: 0)").unwrap();
+                let error = CronConfig::load_or_default(&ron_path).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "Cron max_queued_runs must be greater than zero when overlap_policy is Queue"
                 );
             },
         );
@@ -689,6 +952,18 @@ fn rfc3339(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn cron_run_span(job: &CronJob) -> tracing::Span {
+    tracing::info_span!(
+        "cron.job.run",
+        cron.job.id = %job.id,
+        cron.job.name = %job.name,
+        cron.schedule = %job.schedule.as_string(),
+        cron.run.status = tracing::field::Empty,
+        cron.run.duration_ms = tracing::field::Empty,
+        cron.misfire_count = job.misfire_count
+    )
+}
+
 /// A completed or failed scheduled-run notification.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CronNotification {
@@ -730,9 +1005,30 @@ struct CronSchedulerInner {
     config: CronConfig,
     state: Mutex<CronState>,
     notifications: Mutex<VecDeque<CronNotification>>,
-    running: Mutex<BTreeSet<String>>,
+    run_state: Mutex<CronRunState>,
     hooks: Arc<HookDispatcher>,
     executor: Mutex<Arc<dyn CronJobExecutor>>,
+    clock: Arc<CronClock>,
+}
+
+type CronClock = dyn Fn() -> DateTime<Utc> + Send + Sync;
+
+#[derive(Default)]
+struct CronRunState {
+    running: BTreeSet<String>,
+    queued: VecDeque<QueuedCronRun>,
+    queued_ids: BTreeSet<String>,
+}
+
+struct QueuedCronRun {
+    job: CronJob,
+    manual: bool,
+}
+
+enum RunStart {
+    Started,
+    Queued(bool),
+    Skipped(&'static str),
 }
 
 impl CronScheduler {
@@ -743,8 +1039,16 @@ impl CronScheduler {
 
     /// Creates a scheduler with RON configuration and hook dispatch integration.
     pub(crate) fn with_hooks(config: CronConfig, hooks: Arc<HookDispatcher>) -> Result<Self> {
+        Self::with_clock(config, hooks, Arc::new(Utc::now))
+    }
+
+    fn with_clock(
+        config: CronConfig,
+        hooks: Arc<HookDispatcher>,
+        clock: Arc<CronClock>,
+    ) -> Result<Self> {
         config.validate()?;
-        let now = Utc::now();
+        let now = clock();
         let mut jobs = BTreeMap::new();
         for starter in &config.jobs {
             jobs.insert(
@@ -765,11 +1069,16 @@ impl CronScheduler {
             config,
             state: Mutex::new(CronState { jobs }),
             notifications: Mutex::new(VecDeque::new()),
-            running: Mutex::new(BTreeSet::new()),
+            run_state: Mutex::new(CronRunState::default()),
             hooks,
             executor: Mutex::new(Arc::new(NoopCronJobExecutor)),
+            clock,
         });
         Ok(Self { inner })
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        (self.inner.clock)()
     }
 
     /// Loads `config/cron.ron` or safe defaults.
@@ -823,7 +1132,7 @@ impl CronScheduler {
         if state.jobs.contains_key(&id) {
             bail!("Cron job '{}' already exists", id);
         }
-        let next = schedule.next_after(Utc::now())?;
+        let next = schedule.next_after(self.now())?;
         let job = CronJob {
             id: id.clone(),
             name,
@@ -882,7 +1191,7 @@ impl CronScheduler {
         }
         if let Some(schedule) = schedule {
             job.schedule = schedule;
-            job.next_run_at = job.schedule.next_after(Utc::now())?.map(rfc3339);
+            job.next_run_at = job.schedule.next_after(self.now())?.map(rfc3339);
         }
         if let Some(enabled) = enabled {
             job.enabled = enabled;
@@ -945,7 +1254,7 @@ impl CronScheduler {
             .with_context(|| format!("Cron job '{id}' not found"))?;
         job.enabled = enabled;
         if enabled {
-            job.next_run_at = job.schedule.next_after(Utc::now())?.map(rfc3339);
+            job.next_run_at = job.schedule.next_after(self.now())?.map(rfc3339);
         }
         let updated = job.clone();
         drop(state);
@@ -1003,7 +1312,7 @@ impl CronScheduler {
 
     #[instrument(name = "cron.tick", skip(self))]
     pub async fn tick(&self) -> Result<()> {
-        let now = Utc::now();
+        let now = self.now();
         let due = {
             let state = self
                 .inner
@@ -1023,13 +1332,15 @@ impl CronScheduler {
                 .collect::<Vec<_>>()
         };
         for job in due {
-            if self
+            let saturated = self
                 .inner
-                .running
+                .run_state
                 .lock()
-                .map(|running| running.len() >= self.inner.config.max_concurrent_jobs)
-                .unwrap_or(true)
-            {
+                .map_err(|_| anyhow::anyhow!("Cron run-state mutex is poisoned"))?
+                .running
+                .len()
+                >= self.inner.config.max_concurrent_jobs;
+            if saturated && self.inner.config.overlap_policy == OverlapPolicy::Skip {
                 break;
             }
             self.run_job(job, false).await?;
@@ -1038,116 +1349,231 @@ impl CronScheduler {
     }
 
     async fn run_job(&self, mut job: CronJob, manual: bool) -> Result<CronNotification> {
-        let span = tracing::info_span!(
-            "cron.job.run",
-            cron.job.id = %job.id,
-            cron.job.name = %job.name,
-            cron.schedule = %job.schedule.as_string(),
-            cron.run.status = tracing::field::Empty,
-            cron.run.duration_ms = tracing::field::Empty,
-            cron.misfire_count = job.misfire_count
-        );
+        let span = cron_run_span(&job);
         async {
-            let due_at = job.next_run_at.as_deref().and_then(|value| value.parse::<DateTime<Utc>>().ok());
-            if !manual {
-                if let Some(due_at) = due_at {
-                    let lateness_ms = (Utc::now() - due_at).num_milliseconds().max(0);
-                    let grace_ms = i64::try_from(self.inner.config.tick_interval_ms).unwrap_or(i64::MAX) * 2;
-                    if lateness_ms > grace_ms {
-                        match self.inner.config.misfire_policy {
-                            MisfirePolicy::Skip => {
-                                job.misfire_count += 1;
-                                self.advance_after_misfire(&job, true)?;
-                                let notification = CronNotification {
-                                    job_id: job.id.clone(),
-                                    job_name: job.name.clone(),
-                                    status: "skipped".to_owned(),
-                                    message: "Misfire skipped by policy".to_owned(),
-                                    run_at: rfc3339(Utc::now()),
-                                    duration_ms: 0,
-                                };
-                                self.push_notification(notification.clone());
-                                tracing::Span::current().record("cron.run.status", "skipped");
-                                self.dispatch_cron_event(HookEvent::CronSkipped, &job);
-                                return Ok(notification);
-                            }
-                            MisfirePolicy::RunOnce => {}
-                            MisfirePolicy::CatchUpBounded => {}
-                        }
-                    }
-                }
-            }
-            let added = self.inner.running.lock().map_err(|_| anyhow::anyhow!("Cron running mutex is poisoned"))?.insert(job.id.clone());
-            if !added {
-                let notification = CronNotification {
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    status: "skipped".to_owned(),
-                    message: "Overlapping run prevented".to_owned(),
-                    run_at: rfc3339(Utc::now()),
-                    duration_ms: 0,
-                };
-                self.push_notification(notification.clone());
+            if let Some(notification) = self.skip_misfire_if_needed(&mut job, manual)? {
                 tracing::Span::current().record("cron.run.status", "skipped");
-                self.dispatch_cron_event(HookEvent::CronSkipped, &job);
                 return Ok(notification);
             }
-            let started = std::time::Instant::now();
-            self.dispatch_cron_event(HookEvent::CronTriggered, &job);
-            let executor = self.inner.executor.lock().map_err(|_| anyhow::anyhow!("Cron executor mutex is poisoned"))?.clone();
-            let outcome = executor.execute(&job.action, job.timeout_secs).await;
-            let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            self.inner.running.lock().map_err(|_| anyhow::anyhow!("Cron running mutex is poisoned"))?.remove(&job.id);
-            let notification = match outcome {
-                Ok(output) => {
-                    tracing::Span::current().record("cron.run.status", "completed");
-                    tracing::info!(cron.run.status = "completed", cron.run.duration_ms = duration_ms, "Cron job completed");
-                    CronNotification {
-                        job_id: job.id.clone(),
-                        job_name: job.name.clone(),
-                        status: "completed".to_owned(),
-                        message: output,
-                        run_at: rfc3339(Utc::now()),
-                        duration_ms,
-                    }
+            match self.start_or_queue(&job, manual)? {
+                RunStart::Queued(coalesced) => {
+                    let message = if coalesced {
+                        "Overlapping run coalesced with pending run"
+                    } else {
+                        "Overlapping run queued"
+                    };
+                    let notification = self.run_notification(&job, "queued", message);
+                    self.push_notification(notification.clone());
+                    tracing::Span::current().record("cron.run.status", "queued");
+                    return Ok(notification);
                 }
-                Err(error) => {
-                    tracing::Span::current().record("cron.run.status", "failed");
-                    tracing::error!(cron.run.status = "failed", cron.run.duration_ms = duration_ms, error = %error, "Cron job failed");
-                    CronNotification {
-                        job_id: job.id.clone(),
-                        job_name: job.name.clone(),
-                        status: "failed".to_owned(),
-                        message: format!("{error:#}"),
-                        run_at: rfc3339(Utc::now()),
-                        duration_ms,
-                    }
+                RunStart::Skipped(reason) => {
+                    let notification = self.run_notification(&job, "skipped", reason);
+                    self.push_notification(notification.clone());
+                    tracing::Span::current().record("cron.run.status", "skipped");
+                    self.dispatch_cron_event(HookEvent::CronSkipped, &job);
+                    return Ok(notification);
                 }
-            };
-            self.advance_after_run(&job, &notification.status);
-            self.push_notification(notification.clone());
-            let event = if notification.status == "failed" { HookEvent::CronFailed } else { HookEvent::CronCompleted };
-            self.dispatch_cron_event(event, &job);
+                RunStart::Started => {}
+            }
+
+            let notification = self.execute_started_job(job).await?;
+            self.run_queued_runs().await?;
             Ok(notification)
-        }.instrument(span).await
+        }
+        .instrument(span)
+        .await
+    }
+
+    fn skip_misfire_if_needed(
+        &self,
+        job: &mut CronJob,
+        manual: bool,
+    ) -> Result<Option<CronNotification>> {
+        if manual || self.inner.config.misfire_policy != MisfirePolicy::Skip {
+            return Ok(None);
+        }
+        let Some(due_at) = job
+            .next_run_at
+            .as_deref()
+            .and_then(|value| value.parse::<DateTime<Utc>>().ok())
+        else {
+            return Ok(None);
+        };
+        let grace_ms = i64::try_from(self.inner.config.tick_interval_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(2);
+        if (self.now() - due_at).num_milliseconds().max(0) <= grace_ms {
+            return Ok(None);
+        }
+
+        job.misfire_count = job.misfire_count.saturating_add(1);
+        self.advance_after_misfire(job, true)?;
+        let notification = self.run_notification(job, "skipped", "Misfire skipped by policy");
+        self.push_notification(notification.clone());
+        self.dispatch_cron_event(HookEvent::CronSkipped, job);
+        Ok(Some(notification))
+    }
+
+    fn start_or_queue(&self, job: &CronJob, manual: bool) -> Result<RunStart> {
+        let mut run_state = self
+            .inner
+            .run_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cron run-state mutex is poisoned"))?;
+        let already_running = run_state.running.contains(&job.id);
+        let at_capacity = run_state.running.len() >= self.inner.config.max_concurrent_jobs;
+
+        if self.inner.config.overlap_policy == OverlapPolicy::Queue
+            && (already_running || at_capacity)
+        {
+            if run_state.queued_ids.contains(&job.id) {
+                return Ok(RunStart::Queued(true));
+            }
+            if run_state.queued.len() >= self.inner.config.max_queued_runs {
+                return Ok(RunStart::Skipped("Overlapping run queue is full"));
+            }
+            run_state.queued_ids.insert(job.id.clone());
+            run_state.queued.push_back(QueuedCronRun {
+                job: job.clone(),
+                manual,
+            });
+            return Ok(RunStart::Queued(false));
+        }
+        if already_running {
+            return Ok(RunStart::Skipped("Overlapping run prevented"));
+        }
+
+        run_state.running.insert(job.id.clone());
+        Ok(RunStart::Started)
+    }
+
+    async fn execute_started_job(&self, job: CronJob) -> Result<CronNotification> {
+        let started = std::time::Instant::now();
+        self.dispatch_cron_event(HookEvent::CronTriggered, &job);
+        let executor = match self.inner.executor.lock() {
+            Ok(executor) => Arc::clone(&executor),
+            Err(_) => {
+                self.release_running(&job.id)?;
+                bail!("Cron executor mutex is poisoned");
+            }
+        };
+        let outcome = executor.execute(&job.action, job.timeout_secs).await;
+        let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let notification = match outcome {
+            Ok(output) => {
+                tracing::Span::current().record("cron.run.status", "completed");
+                tracing::info!(
+                    cron.run.status = "completed",
+                    cron.run.duration_ms = duration_ms,
+                    "Cron job completed"
+                );
+                self.run_notification(&job, "completed", &output)
+            }
+            Err(error) => {
+                tracing::Span::current().record("cron.run.status", "failed");
+                tracing::error!(cron.run.status = "failed", cron.run.duration_ms = duration_ms, error = %error, "Cron job failed");
+                self.run_notification(&job, "failed", &format!("{error:#}"))
+            }
+        };
+        let mut notification = notification;
+        notification.duration_ms = duration_ms;
+        self.advance_after_run(&job, &notification.status);
+        self.push_notification(notification.clone());
+        let event = if notification.status == "failed" {
+            HookEvent::CronFailed
+        } else {
+            HookEvent::CronCompleted
+        };
+        self.dispatch_cron_event(event, &job);
+        self.release_running(&job.id)?;
+        Ok(notification)
+    }
+
+    async fn run_queued_runs(&self) -> Result<()> {
+        loop {
+            let queued = {
+                let mut run_state = self
+                    .inner
+                    .run_state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Cron run-state mutex is poisoned"))?;
+                if run_state.running.len() >= self.inner.config.max_concurrent_jobs {
+                    return Ok(());
+                }
+                let Some(next) = run_state.queued.front() else {
+                    return Ok(());
+                };
+                if run_state.running.contains(&next.job.id) {
+                    return Ok(());
+                }
+                let queued = run_state.queued.pop_front().expect("front was present");
+                run_state.queued_ids.remove(&queued.job.id);
+                run_state.running.insert(queued.job.id.clone());
+                queued
+            };
+
+            let mut job = queued.job;
+            let span = cron_run_span(&job);
+            let ran = async {
+                match self.skip_misfire_if_needed(&mut job, queued.manual) {
+                    Ok(Some(_)) => {
+                        tracing::Span::current().record("cron.run.status", "skipped");
+                        self.release_running(&job.id)?;
+                        Ok(false)
+                    }
+                    Ok(None) => {
+                        self.execute_started_job(job).await?;
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        self.release_running(&job.id)?;
+                        Err(error)
+                    }
+                }
+            }
+            .instrument(span)
+            .await?;
+            if !ran {
+                continue;
+            }
+        }
+    }
+
+    fn release_running(&self, id: &str) -> Result<()> {
+        self.inner
+            .run_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cron run-state mutex is poisoned"))?
+            .running
+            .remove(id);
+        Ok(())
+    }
+
+    fn run_notification(&self, job: &CronJob, status: &str, message: &str) -> CronNotification {
+        CronNotification {
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            status: status.to_owned(),
+            message: message.to_owned(),
+            run_at: rfc3339(self.now()),
+            duration_ms: 0,
+        }
     }
 
     fn advance_after_run(&self, job: &CronJob, status: &str) {
         if let Ok(mut state) = self.inner.state.lock() {
             if let Some(current) = state.jobs.get_mut(&job.id) {
                 current.last_run_status = status.to_owned();
-                current.last_run_at = Some(rfc3339(Utc::now()));
+                let now = self.now();
+                current.last_run_at = Some(rfc3339(now));
                 current.run_count = current.run_count.saturating_add(1);
                 if matches!(current.schedule, ScheduleSpec::OneShot { .. }) {
                     current.enabled = false;
                     current.next_run_at = None;
                 } else {
-                    current.next_run_at = current
-                        .schedule
-                        .next_after(Utc::now())
-                        .ok()
-                        .flatten()
-                        .map(rfc3339);
+                    current.next_run_at =
+                        current.schedule.next_after(now).ok().flatten().map(rfc3339);
                 }
             }
         }
@@ -1163,7 +1589,7 @@ impl CronScheduler {
         if let Some(current) = state.jobs.get_mut(&job.id) {
             current.misfire_count = current.misfire_count.saturating_add(1);
             if skip {
-                current.next_run_at = current.schedule.next_after(Utc::now())?.map(rfc3339);
+                current.next_run_at = current.schedule.next_after(self.now())?.map(rfc3339);
             }
         }
         drop(state);

@@ -717,6 +717,7 @@ mod tests {
     };
     use crate::{
         background::{BackgroundConfig, BackgroundManager},
+        cron::{CronAction, CronScheduler, ScheduleSpec, config::CronConfig},
         error_recovery::{ErrorRecoveryConfig, ErrorRecoveryEngine},
         hooks::HookDispatcher,
         memory::NoopMemoryBackend,
@@ -863,6 +864,75 @@ mod tests {
                 assert!(execution.output.contains("Permission denied"));
                 assert!(!execution.output.contains("should-not-run"));
                 assert!(!execution.metrics.succeeded);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn plan_and_strict_cron_denials_preserve_memory_and_persisted_schedule_state() {
+        crate::test_telemetry::run_async_test_case(
+            "tools::tests::plan_and_strict_cron_denials_preserve_memory_and_persisted_schedule_state",
+            async {
+                let permissions_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("config/permissions");
+
+                for mode in ["/mode plan", "/profile strict"] {
+                    let mut permission_manager =
+                        PermissionManager::load(&permissions_dir).unwrap();
+                    permission_manager.handle_command(mode).unwrap();
+                    let permissions = Arc::new(Mutex::new(permission_manager));
+
+                    let directory = tempfile::tempdir().unwrap();
+                    let state_path = directory.path().join("cron.state.ron");
+                    let scheduler = Arc::new(
+                        CronScheduler::with_hooks(
+                            CronConfig {
+                                persist_state_path: state_path.clone(),
+                                ..CronConfig::default()
+                            },
+                            Arc::new(HookDispatcher::disabled()),
+                        )
+                        .unwrap(),
+                    );
+                    let before = scheduler
+                        .create_job(
+                            "protected".to_owned(),
+                            "Protected schedule".to_owned(),
+                            ScheduleSpec::Interval { seconds: 60 },
+                            true,
+                            "UTC".to_owned(),
+                            Some(10),
+                            CronAction::Noop,
+                        )
+                        .unwrap();
+                    let persisted_before = std::fs::read(&state_path).unwrap();
+
+                    let mut registry = ToolRegistry::with_permissions_and_hooks(
+                        permissions,
+                        Arc::new(HookDispatcher::disabled()),
+                        Arc::new(ErrorRecoveryEngine::default()),
+                    );
+                    registry.register(ManageCronTool::new(Arc::clone(&scheduler)));
+                    let execution = registry
+                        .dispatch_with_metrics(
+                            "manage_cron",
+                            r#"{"action":"pause","id":"protected"}"#,
+                        )
+                        .await
+                        .unwrap();
+
+                    assert!(
+                        execution.output.contains("Permission denied"),
+                        "{mode}: {}",
+                        execution.output
+                    );
+                    assert!(!execution.metrics.succeeded);
+                    assert_eq!(scheduler.get_job("protected").unwrap().unwrap(), before);
+                    assert_eq!(std::fs::read(&state_path).unwrap(), persisted_before);
+                }
             },
         )
         .await;

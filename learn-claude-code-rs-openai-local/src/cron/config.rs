@@ -21,6 +21,21 @@ impl Default for MisfirePolicy {
     }
 }
 
+/// Behavior when a job is triggered while it is already running or capacity is full.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub enum OverlapPolicy {
+    /// Record an overlapping trigger as skipped.
+    Skip,
+    /// Retain one pending trigger per job until a worker slot is available.
+    Queue,
+}
+
+impl Default for OverlapPolicy {
+    fn default() -> Self {
+        Self::Skip
+    }
+}
+
 /// A predefined cron job loaded from `config/cron.ron`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +70,12 @@ pub struct CronConfig {
     pub max_jobs: usize,
     #[serde(default)]
     pub misfire_policy: MisfirePolicy,
+    /// Controls what happens when a scheduled job overlaps or all worker slots are busy.
+    #[serde(default)]
+    pub overlap_policy: OverlapPolicy,
+    /// Maximum number of distinct pending jobs retained by [`OverlapPolicy::Queue`].
+    #[serde(default = "default_max_queued_runs")]
+    pub max_queued_runs: usize,
     #[serde(default = "default_timeout_secs")]
     pub default_timeout_secs: u64,
     #[serde(default = "default_persist_state_path")]
@@ -75,6 +96,9 @@ fn default_max_concurrent_jobs() -> usize {
 fn default_max_jobs() -> usize {
     100
 }
+fn default_max_queued_runs() -> usize {
+    100
+}
 fn default_timeout_secs() -> u64 {
     300
 }
@@ -90,6 +114,8 @@ impl Default for CronConfig {
             max_concurrent_jobs: 4,
             max_jobs: 100,
             misfire_policy: MisfirePolicy::Skip,
+            overlap_policy: OverlapPolicy::Skip,
+            max_queued_runs: default_max_queued_runs(),
             default_timeout_secs: 300,
             persist_state_path: default_persist_state_path(),
             jobs: Vec::new(),
@@ -125,6 +151,9 @@ impl CronConfig {
         }
         if self.max_jobs == 0 {
             bail!("Cron max_jobs must be greater than zero");
+        }
+        if self.overlap_policy == OverlapPolicy::Queue && self.max_queued_runs == 0 {
+            bail!("Cron max_queued_runs must be greater than zero when overlap_policy is Queue");
         }
         if self.default_timeout_secs == 0 {
             bail!("Cron default_timeout_secs must be greater than zero");
