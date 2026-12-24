@@ -264,6 +264,8 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
             tool.as_str(),
             "bash"
                 | "read_file"
+                | "write_file"
+                | "edit_file"
                 | "todo_write"
                 | "delegate_task"
                 | "memory"
@@ -560,7 +562,7 @@ mod tests {
 
     use super::{
         AgentRonConfig, TodoItem, TodoState, TodoStatus, parse_toon_field, parse_toon_table,
-        toon_string, toon_table,
+        toon_string, toon_table, validate_tool_names,
     };
 
     #[test]
@@ -676,6 +678,14 @@ mod tests {
         assert_eq!(config.allowed_tools, ["bash", "delegate_task"]);
         assert_eq!(config.subagents[0].name, "code_runner");
         assert_eq!(config.subagents[0].max_depth, 2);
+    }
+
+    #[test]
+    fn accepts_configured_write_and_edit_file_tools() {
+        assert!(
+            validate_tool_names(&["write_file".to_owned(), "edit_file".to_owned()], "agent")
+                .is_ok()
+        );
     }
 
     #[test]

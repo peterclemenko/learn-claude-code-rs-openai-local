@@ -1047,4 +1047,71 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn strict_and_plan_modes_deny_mcp_write_and_high_risk_mutations() {
+        crate::test_telemetry::run_test_case(
+            "permission::tests::strict_and_plan_modes_deny_mcp_write_and_high_risk_mutations",
+            || {
+                let permissions_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("config/permissions");
+                let mut strict = PermissionManager::load(&permissions_path).unwrap();
+                strict.handle_command("/profile strict").unwrap();
+                let mut plan = PermissionManager::load(&permissions_path).unwrap();
+                plan.handle_command("/mode plan").unwrap();
+
+                for (mode, manager) in [("strict", &strict), ("plan", &plan)] {
+                    for risk in [crate::mcp::McpRisk::Write, crate::mcp::McpRisk::High] {
+                        let (behavior, reason) = manager.check_mcp(
+                            "mutating_tool",
+                            r#"{"operation":"change"}"#,
+                            risk,
+                            true,
+                        );
+                        assert_eq!(
+                            behavior,
+                            PermissionBehavior::Deny,
+                            "{mode} mode must deny {risk:?} mutations"
+                        );
+                        assert!(
+                            reason.contains("block MCP Write and High risk tools"),
+                            "{mode} denial should explain the blocked risk: {reason}"
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn auto_mode_does_not_cache_mcp_approval_between_turns() {
+        crate::test_telemetry::run_test_case(
+            "permission::tests::auto_mode_does_not_cache_mcp_approval_between_turns",
+            || {
+                let permissions_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("config/permissions");
+                let mut manager = PermissionManager::load(permissions_path).unwrap();
+                manager.handle_command("/mode auto").unwrap();
+
+                for turn in 1..=2 {
+                    let (behavior, reason) = manager.check_mcp(
+                        "mutating_tool",
+                        r#"{"operation":"change"}"#,
+                        crate::mcp::McpRisk::Write,
+                        true,
+                    );
+                    assert_eq!(
+                        behavior,
+                        PermissionBehavior::Ask,
+                        "the unapproved mutation must still require approval on check {turn}"
+                    );
+                    assert!(reason.contains("requires approval"));
+                }
+            },
+        );
+    }
 }

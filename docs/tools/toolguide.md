@@ -6,6 +6,8 @@ This directory documents every agent tool implemented under `learn-claude-code-r
 
 - [bash](./bash.md)
 - [read_file](./read_file.md)
+- [write_file](./write_file.md)
+- [edit_file](./edit_file.md)
 - [todo_write](./todo_write.md)
 
 ## Memory

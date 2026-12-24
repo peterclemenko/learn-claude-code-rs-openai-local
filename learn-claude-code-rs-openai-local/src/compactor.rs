@@ -273,7 +273,11 @@ mod tests {
     use serde_json::json;
 
     use super::{CompactionConfig, CompactionStateSnapshot, ContextCompactor, SUMMARY_NAME};
-    use crate::agent::ChatCompletionClient;
+    use crate::{
+        agent::ChatCompletionClient,
+        permission::PermissionManager,
+        tasks::{TaskRecord, format_tasks_as_toon},
+    };
 
     #[derive(Default)]
     struct MockChatClient {
@@ -509,6 +513,106 @@ mod tests {
         )));
     }
 
+    #[tokio::test]
+    async fn compaction_preserves_pinned_state_and_recent_tool_results() {
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "active-task-42",
+            "subject": "Finish compaction tests",
+            "description": "Keep the active lease attached to its task.",
+            "status": "InProgress",
+            "owner": "worker-7",
+            "lease_expires_at": "2026-12-24T12:00:00Z",
+            "created_at": "2026-12-23T12:00:00Z",
+            "updated_at": "2026-12-23T12:30:00Z"
+        }))
+        .unwrap();
+        let task_ron = ron::to_string(&task).unwrap();
+        let restored_task: TaskRecord = ron::from_str(&task_ron).unwrap();
+        let task_toon = format_tasks_as_toon(std::slice::from_ref(&restored_task));
+
+        let mut permissions = PermissionManager::allow_all_for_tests();
+        permissions.handle_command("/mode plan").unwrap();
+        let permission_snapshot = permissions.handle_command("/rules").unwrap();
+        let pinned_constraints =
+            "Pinned constraints: never expose secrets; follow the user's requested scope.";
+        let state_snapshot = format!(
+            "{pinned_constraints}\n\nActive task state (TOON):\n{task_toon}\n\nPermission state:\n{permission_snapshot}"
+        );
+
+        let client = Arc::new(MockChatClient::new(vec![response(
+            "Historical decision retained.",
+        )]));
+        let compactor = ContextCompactor::new(config(), client.clone(), "local-model");
+        let mut messages = vec![
+            message("system", &state_snapshot),
+            message("user", &"an old question ".repeat(100)),
+            message("assistant", &"an old answer ".repeat(100)),
+            message("user", "Run the latest check."),
+            serde_json::from_value(json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call-latest-check",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"src/lib.rs\"}"
+                    }
+                }]
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "tool",
+                "tool_call_id": "call-latest-check",
+                "content": "Recent tool result: src/lib.rs contains the expected check."
+            }))
+            .unwrap(),
+        ];
+
+        compactor
+            .compact_if_needed(&mut messages, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let retained_system_content = match &messages[0] {
+            async_openai::types::chat::ChatCompletionRequestMessage::System(system) => {
+                match &system.content {
+                    ChatCompletionRequestSystemMessageContent::Text(content) => content,
+                    _ => panic!("Expected text system state"),
+                }
+            }
+            _ => panic!("Expected pinned state to remain the first message"),
+        };
+        assert_eq!(retained_system_content, &state_snapshot);
+        assert!(retained_system_content.contains(pinned_constraints));
+        assert!(retained_system_content.contains("active-task-42"));
+        assert!(retained_system_content.contains("2026-12-24T12:00:00Z"));
+        assert!(retained_system_content.contains("Permission mode: plan"));
+        assert_eq!(restored_task.id, "active-task-42");
+        assert_eq!(
+            restored_task.lease_expires_at.as_deref(),
+            Some("2026-12-24T12:00:00Z")
+        );
+
+        let retained_messages = serde_json::to_value(&messages).unwrap();
+        let retained_messages = retained_messages.as_array().unwrap();
+        assert!(retained_messages.iter().any(|message| {
+            message["role"] == "assistant" && message["tool_calls"][0]["id"] == "call-latest-check"
+        }));
+        assert!(retained_messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "call-latest-check"
+                && message["content"]
+                    == "Recent tool result: src/lib.rs contains the expected check."
+        }));
+        assert!(
+            !serde_json::to_string(&client.requests()[0].messages)
+                .unwrap()
+                .contains(pinned_constraints),
+            "pinned system state must not be folded into lossy historical summarization"
+        );
+    }
+
     #[test]
     fn compaction_snapshot_uses_toon_table_format() {
         let snapshot = CompactionStateSnapshot {
@@ -520,6 +624,24 @@ mod tests {
         assert_eq!(
             snapshot.render_toon(),
             "compaction_state[1]{epoch,original_tokens,compacted_tokens,summary_hash}:\n\"2\",\"9000\",\"3000\",\"abcd1234\""
+        );
+    }
+
+    #[test]
+    fn compaction_snapshot_round_trips_through_ron_and_toon() {
+        let snapshot = CompactionStateSnapshot {
+            epoch: 7,
+            original_tokens: 12_000,
+            compacted_tokens: 4_000,
+            summary_hash: "deadbeef".to_owned(),
+        };
+        let ron = ron::to_string(&snapshot).unwrap();
+        let restored: CompactionStateSnapshot = ron::from_str(&ron).unwrap();
+
+        assert_eq!(restored, snapshot);
+        assert_eq!(
+            restored.render_toon(),
+            "compaction_state[1]{epoch,original_tokens,compacted_tokens,summary_hash}:\n\"7\",\"12000\",\"4000\",\"deadbeef\""
         );
     }
 

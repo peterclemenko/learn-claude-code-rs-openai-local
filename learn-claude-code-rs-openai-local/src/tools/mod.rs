@@ -32,7 +32,7 @@ use crate::{
 pub(crate) use background::BackgroundTool;
 pub use bash::BashTool;
 pub(crate) use cron::{GetCronTool, ListCronTool, ManageCronTool, ScheduleCronTool};
-pub use file::ReadFileTool;
+pub use file::{EditFileTool, ReadFileTool, WriteFileTool};
 pub use memory::MemoryTool;
 pub use system_prompt::SelectSystemPromptTool;
 pub use task_inspection::TaskInspectionTool;
@@ -711,9 +711,9 @@ mod tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
     use super::{
-        BackgroundTool, BashTool, GetCronTool, ListCronTool, ManageCronTool, MemoryTool,
-        ReadFileTool, ScheduleCronTool, TaskInspectionTool, TaskManagementTool, TodoTool,
-        ToolExecutionMetrics, ToolRegistry, ToonTool,
+        BackgroundTool, BashTool, EditFileTool, GetCronTool, ListCronTool, ManageCronTool,
+        MemoryTool, ReadFileTool, ScheduleCronTool, TaskInspectionTool, TaskManagementTool,
+        TodoTool, ToolExecutionMetrics, ToolRegistry, ToonTool, WriteFileTool,
     };
     use crate::{
         background::{BackgroundConfig, BackgroundManager},
@@ -741,6 +741,8 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(BashTool);
         registry.register(ReadFileTool);
+        registry.register(WriteFileTool);
+        registry.register(EditFileTool);
         registry.register(TodoTool::new(Arc::clone(&state)));
         (registry, state)
     }
@@ -1094,6 +1096,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_bounds_large_shell_results_before_context_injection() {
+        let (registry, _) = builtin_registry();
+        let input = r#"{"command":"printf '%1000000s' x"}"#;
+        let execution = registry.dispatch_with_metrics("bash", input).await.unwrap();
+        assert!(execution.output.len() <= 64 * 1024);
+        assert!(execution.output.contains("[truncated at 64 KiB]"));
+        assert_usage(&execution.metrics, "bash", input, &execution.output);
+    }
+
+    #[tokio::test]
     async fn read_file_returns_contents_and_reports_execution_usage() {
         let (registry, _) = builtin_registry();
         let file_path = std::env::temp_dir().join(format!(
@@ -1114,6 +1126,43 @@ mod tests {
         assert!(file.output.contains(file_content.trim_end()));
         assert_usage(&file.metrics, "read_file", &file_input, &file.output);
         fs::remove_file(file_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_tools_are_available_through_registry_dispatch() {
+        let (registry, _) = builtin_registry();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dispatch.txt");
+        let write_input = serde_json::json!({
+            "path": path,
+            "content": "before"
+        })
+        .to_string();
+        let written = registry
+            .dispatch_with_metrics("write_file", &write_input)
+            .await
+            .unwrap();
+        assert!(written.output.contains("written"));
+        assert_usage(
+            &written.metrics,
+            "write_file",
+            &write_input,
+            &written.output,
+        );
+
+        let edit_input = serde_json::json!({
+            "path": path,
+            "old_string": "before",
+            "new_string": "after"
+        })
+        .to_string();
+        let edited = registry
+            .dispatch_with_metrics("edit_file", &edit_input)
+            .await
+            .unwrap();
+        assert!(edited.output.contains("edited"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "after");
+        assert_usage(&edited.metrics, "edit_file", &edit_input, &edited.output);
     }
 
     #[tokio::test]
