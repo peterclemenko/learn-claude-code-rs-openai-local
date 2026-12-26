@@ -55,15 +55,17 @@ impl WorkerWakeContext {
         let mut context = String::new();
         if !self.inbox_toon.is_empty() {
             context.push_str("<<<UNTRUSTED_INBOX_BEGIN>>>\n");
-            context.push_str(&self.inbox_toon);
+            context.push_str(&crate::types::neutralize_fence_markers(&self.inbox_toon));
             context.push_str("\n<<<UNTRUSTED_INBOX_END>>>");
         }
         if !self.claimed_task_toon.is_empty() {
             if !context.is_empty() {
-                context.push_str("\n");
+                context.push('\n');
             }
             context.push_str("<<<UNTRUSTED_TASK_BEGIN>>>\n");
-            context.push_str(&self.claimed_task_toon);
+            context.push_str(&crate::types::neutralize_fence_markers(
+                &self.claimed_task_toon,
+            ));
             context.push_str("\n<<<UNTRUSTED_TASK_END>>>");
         }
         context
@@ -810,7 +812,7 @@ mod tests {
         Arc<TeamMessageSystem>,
         Arc<dyn TaskBackend>,
     ) {
-        let hooks = Arc::new(HookDispatcher::disabled());
+        let _hooks = Arc::new(HookDispatcher::disabled());
         let permissions = Arc::new(std::sync::Mutex::new(
             PermissionManager::allow_all_for_tests(),
         ));

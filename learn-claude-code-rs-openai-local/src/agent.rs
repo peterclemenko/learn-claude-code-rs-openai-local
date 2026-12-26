@@ -463,14 +463,14 @@ impl Agent {
         self.turns_completed.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn handle_permission_command(&self, command: &str) -> Result<String> {
+    pub fn handle_permission_command(&self, command: &str) -> Result<String> {
         self.permissions
             .lock()
             .map_err(|error| anyhow::anyhow!("Permission manager mutex is poisoned: {error}"))?
             .handle_command(command)
     }
 
-    pub(crate) async fn handle_runtime_command(&self, command: &str) -> Result<Option<String>> {
+    pub async fn handle_runtime_command(&self, command: &str) -> Result<Option<String>> {
         match command.split_whitespace().next() {
             Some("/mode") => {
                 let result = self.handle_permission_command(command)?;
@@ -490,11 +490,11 @@ impl Agent {
         }
     }
 
-    pub(crate) async fn session_start(&self) {
+    pub async fn session_start(&self) {
         self.hooks.session_start().await;
     }
 
-    pub(crate) async fn session_end(&self) {
+    pub async fn session_end(&self) {
         self.hooks.session_end().await;
     }
 
@@ -957,7 +957,21 @@ fn context_window_utilization(prompt_tokens: u32, capacity: u64) -> Option<f64> 
     (capacity > 0).then(|| f64::from(prompt_tokens) / capacity as f64 * 100.0)
 }
 
-fn validate_chat_message_history(messages: &[ChatCompletionRequestMessage]) -> Result<()> {
+/// Validates OpenAI chat message ordering and tool-call correlation invariants.
+///
+/// # Architectural Invariants
+/// - Conversations must start with at least one `system` message before any `user` turn.
+/// - `system` / `developer` messages are rejected after the conversation begins.
+/// - `user` and `assistant` turns must alternate strictly, and every `tool` message
+///   must answer an active pending `tool_call_id` emitted by the preceding `assistant` turn.
+///
+/// # Arguments
+/// * `messages` - Ordered slice of OpenAI chat completion request messages.
+///
+/// # Errors
+/// Returns an error if role ordering, required system/user presence, or tool-call
+/// correlation invariants are violated.
+pub fn validate_chat_message_history(messages: &[ChatCompletionRequestMessage]) -> Result<()> {
     let mut has_system_message = false;
     let mut conversation_started = false;
     let mut previous_role = None;

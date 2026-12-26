@@ -128,6 +128,83 @@ pub struct ScopedSubagent {
     pub worktree: Option<String>,
 }
 
+/// Validates a worktree lane identifier against traversal, separator, and control-byte attacks.
+///
+/// # Errors
+/// Returns an error if `name` is empty, `.` or `..`, contains `/`, `\`, NUL, or any control
+/// character, or does not represent a single normal path component.
+pub fn validate_lane_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\') || c.is_control())
+        || name == "."
+        || name == ".."
+    {
+        bail!("Invalid worktree lane name '{name}'");
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => bail!("Invalid worktree lane name '{name}'"),
+    }
+}
+
+/// Resolves `candidate` strictly beneath canonical `lane_root`, rejecting traversal and
+/// symlinks (including dangling symlinks) that point outside `lane_root`.
+///
+/// # Errors
+/// Returns an error if `candidate` fails [`validate_lane_name`], `lane_root` cannot be
+/// canonicalized, or the resolved path (or symlink target) escapes `lane_root`.
+#[tracing::instrument(
+    name = "worktree.resolve_contained_lane_path",
+    skip(lane_root, candidate),
+    fields(worktree.lane = %candidate)
+)]
+pub fn resolve_contained_lane_path(lane_root: &Path, candidate: &str) -> Result<PathBuf> {
+    validate_lane_name(candidate)?;
+    let root = fs::canonicalize(lane_root)
+        .with_context(|| format!("Lane root {} is unavailable", lane_root.display()))?;
+    let lexical = root.join(candidate);
+    if lexical == root || !lexical.starts_with(&root) {
+        bail!("Worktree path escapes canonical lane root");
+    }
+    match fs::symlink_metadata(&lexical) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                match fs::canonicalize(&lexical) {
+                    Ok(canonical) if canonical != root && canonical.starts_with(&root) => {
+                        Ok(canonical)
+                    }
+                    Ok(_) => bail!("Worktree symlink escapes canonical lane root"),
+                    Err(_) => {
+                        // Dangling symlink: reject unconditionally because the target cannot be
+                        // verified to reside inside canonical lane_root.
+                        bail!(
+                            "Worktree symlink target is unresolved or escapes canonical lane root"
+                        )
+                    }
+                }
+            } else {
+                let canonical = fs::canonicalize(&lexical).with_context(|| {
+                    format!("Failed to resolve lane path {}", lexical.display())
+                })?;
+                if canonical == root || !canonical.starts_with(&root) {
+                    bail!("Worktree path escapes canonical lane root");
+                }
+                Ok(canonical)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(lexical),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect candidate lane path {}",
+                lexical.display()
+            )
+        }),
+    }
+}
+
 impl WorktreeManager {
     pub(crate) fn new(
         config: WorktreeManagerConfig,
@@ -160,48 +237,15 @@ impl WorktreeManager {
         self.config.lane_root.join("events.ronl")
     }
 
-    fn canonical_lane_root(&self) -> Result<PathBuf> {
-        fs::canonicalize(&self.config.lane_root).with_context(|| {
-            format!(
-                "Lane root {} is unavailable",
-                self.config.lane_root.display()
-            )
-        })
-    }
-
     fn validate_lane_name(name: &str) -> Result<()> {
-        if name.is_empty()
-            || name
-                .chars()
-                .any(|c| matches!(c, '/' | '\\') || c.is_control())
-            || name == "."
-            || name == ".."
-        {
-            bail!("Invalid worktree lane name '{name}'");
-        }
-        Ok(())
+        validate_lane_name(name)
     }
 
     fn contain_path(&self, candidate: &Path) -> Result<PathBuf> {
-        let root = self.canonical_lane_root()?;
-        let lexical = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            root.join(candidate)
-        };
-        if lexical == root || !lexical.starts_with(&root) {
-            bail!("Worktree path escapes canonical lane root");
-        }
-        if lexical.exists() {
-            let canonical = fs::canonicalize(&lexical)
-                .with_context(|| format!("Failed to resolve lane path {}", lexical.display()))?;
-            if canonical == root || !canonical.starts_with(&root) {
-                bail!("Worktree path or symlink escapes canonical lane root");
-            }
-            Ok(canonical)
-        } else {
-            Ok(lexical)
-        }
+        let name = candidate
+            .to_str()
+            .context("Worktree lane path must be valid UTF-8")?;
+        resolve_contained_lane_path(&self.config.lane_root, name)
     }
 
     fn lock(&self) -> Result<std::fs::File> {

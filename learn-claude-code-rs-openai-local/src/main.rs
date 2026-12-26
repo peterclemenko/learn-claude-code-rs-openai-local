@@ -1,38 +1,9 @@
-pub mod acp;
-mod agent;
-pub mod background;
-mod compactor;
-mod context_window;
-pub mod cron;
-mod error_recovery;
-mod hooks;
-mod mcp;
-pub mod memory;
-mod permission;
-pub mod prompt;
-mod skills;
-mod subagent;
-pub mod tasks;
-pub mod teams;
-mod telemetry;
-#[cfg(test)]
-mod test_telemetry;
-mod tools;
-mod types;
-
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use crate::prompt::{PromptChangeSource, PromptConfig, PromptManager};
-use crate::{
-    agent::Agent,
-    compactor::CompactionConfig,
-    telemetry::init_telemetry,
-    types::{AgentRonConfig, TodoState},
-};
 use anyhow::{Context, Result};
 use async_openai::types::chat::{
     ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs,
@@ -40,6 +11,14 @@ use async_openai::types::chat::{
 };
 use clap::Parser;
 use inquire::Text;
+use learn_claude_code_rs_openai_local::{
+    acp,
+    agent::Agent,
+    compactor::CompactionConfig,
+    prompt::{PromptChangeSource, PromptConfig, PromptManager},
+    telemetry::init_telemetry,
+    types::{AgentRonConfig, TodoState},
+};
 
 #[derive(Debug, Parser)]
 #[command(author, version, about)]

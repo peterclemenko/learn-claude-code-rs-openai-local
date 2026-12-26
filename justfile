@@ -19,8 +19,12 @@ test:
     RUST_TEST_THREADS=1 nix develop --command cargo test --workspace -- --nocapture
 
 # Run tests with all features enabled
-test-all:
+test-all: test-proptest test-otel
     RUST_TEST_THREADS=1 OTEL_SDK_DISABLED="${OTEL_SDK_DISABLED:-true}" nix develop --command cargo test --workspace --all-features -- --nocapture
+
+# Run pure-Rust property-based boundary tests offline
+test-proptest:
+    PROPTEST_CASES="${PROPTEST_CASES:-256}" nix develop --command cargo test --offline --test proptest_boundaries
 
 # Run clippy checks across all packages and targets
 lint:

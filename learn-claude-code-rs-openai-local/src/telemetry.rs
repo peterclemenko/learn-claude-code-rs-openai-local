@@ -4,12 +4,12 @@ use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
-pub(crate) struct TelemetryProvider {
+pub struct TelemetryProvider {
     provider: Option<SdkTracerProvider>,
 }
 
 impl TelemetryProvider {
-    pub(crate) fn shutdown(&self) -> Result<()> {
+    pub fn shutdown(&self) -> Result<()> {
         if let Some(provider) = &self.provider {
             provider
                 .shutdown()
@@ -19,7 +19,7 @@ impl TelemetryProvider {
     }
 }
 
-pub(crate) fn init_telemetry(
+pub fn init_telemetry(
     enabled: bool,
     service_name: &str,
     fallback_endpoint: &str,

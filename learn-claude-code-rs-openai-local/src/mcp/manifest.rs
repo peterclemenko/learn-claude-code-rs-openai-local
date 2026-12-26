@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum McpRisk {
+pub enum McpRisk {
     Read,
     Write,
     High,
@@ -22,17 +22,17 @@ impl Default for McpRisk {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct McpManifest {
+pub struct McpManifest {
     #[serde(default = "default_plugin")]
-    pub(crate) plugin: String,
+    pub plugin: String,
     #[serde(default)]
-    pub(crate) allow_unpinned_runners: bool,
+    pub allow_unpinned_runners: bool,
     #[serde(default)]
-    pub(crate) approved_servers: BTreeSet<String>,
+    pub approved_servers: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) allowed_http_hosts: BTreeSet<String>,
+    pub allowed_http_hosts: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) servers: Vec<McpServerConfig>,
+    pub servers: Vec<McpServerConfig>,
 }
 
 impl Default for McpManifest {
@@ -49,41 +49,50 @@ impl Default for McpManifest {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct McpServerConfig {
-    pub(crate) name: String,
+pub struct McpServerConfig {
+    pub name: String,
     #[serde(default = "default_enabled")]
-    pub(crate) enabled: bool,
-    pub(crate) command: String,
+    pub enabled: bool,
+    pub command: String,
     #[serde(default)]
-    pub(crate) args: Vec<String>,
+    pub args: Vec<String>,
     #[serde(default)]
-    pub(crate) env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
     #[serde(default = "default_connect_timeout")]
-    pub(crate) connect_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
     #[serde(default = "default_call_timeout")]
-    pub(crate) call_timeout_secs: u64,
+    pub call_timeout_secs: u64,
     #[serde(default = "default_max_concurrency")]
-    pub(crate) max_concurrency: usize,
+    pub max_concurrency: usize,
     #[serde(default = "default_max_failures")]
-    pub(crate) max_failures: u32,
+    pub max_failures: u32,
     #[serde(default = "default_quarantine_backoff")]
-    pub(crate) quarantine_backoff_secs: u64,
+    pub quarantine_backoff_secs: u64,
     #[serde(default)]
-    pub(crate) risk_default: McpRisk,
+    pub risk_default: McpRisk,
 }
 
 impl McpManifest {
-    pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read MCP manifest {}", path.display()))?;
-        let manifest: Self = ron::from_str(&content)
-            .with_context(|| format!("Failed to parse RON MCP manifest {}", path.display()))?;
-        manifest.validate(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        Self::parse_ron(&content, path.parent().unwrap_or_else(|| Path::new(".")))
+            .with_context(|| format!("Failed to parse RON MCP manifest {}", path.display()))
+    }
+
+    /// Parses and validates an MCP RON manifest string within byte and NUL-byte bounds.
+    pub fn parse_ron(content: &str, base_dir: &Path) -> Result<Self> {
+        let manifest: Self = crate::types::parse_ron_bounded(
+            content,
+            crate::types::MAX_RON_MANIFEST_BYTES,
+            "MCP manifest",
+        )?;
+        manifest.validate(base_dir)?;
         Ok(manifest)
     }
 
-    pub(crate) fn validate(&self, base_dir: &Path) -> Result<()> {
+    pub fn validate(&self, base_dir: &Path) -> Result<()> {
         ensure!(
             !self.plugin.trim().is_empty(),
             "MCP plugin name must not be empty"
@@ -150,6 +159,11 @@ fn validate_component(value: &str, label: &str) -> Result<()> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
         "MCP {label} name '{value}' contains unsupported characters"
+    );
+    ensure!(
+        value.len() <= super::router::MAX_MCP_COMPONENT_BYTES,
+        "MCP {label} name '{value}' exceeds maximum length of {} bytes",
+        super::router::MAX_MCP_COMPONENT_BYTES
     );
     ensure!(
         !value.contains("__"),

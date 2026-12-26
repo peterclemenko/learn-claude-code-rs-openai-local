@@ -417,6 +417,112 @@ fn json_scalar(value: &serde_json::Value, field: &str) -> Result<String> {
     }
 }
 
+/// Maximum permitted byte size for RON manifest/config payloads parsed via [`parse_ron_bounded`].
+pub const MAX_RON_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Overhead allowance (quotes plus truncation ellipsis) for [`toon_bounded_untrusted`].
+pub const TOON_UNTRUSTED_OVERHEAD_BYTES: usize = 8;
+
+/// Parses a RON configuration/manifest strictly within byte and null-byte boundaries.
+///
+/// # Architectural Invariants
+/// - Rejects payloads exceeding `max_bytes` before invoking the RON deserializer.
+/// - Rejects payloads containing NUL (`'\0'`) bytes so malformed binary input fails closed.
+///
+/// # Arguments
+/// * `input` - Raw RON text payload.
+/// * `max_bytes` - Maximum allowed UTF-8 byte length.
+/// * `label` - Human-readable manifest label used in error messages.
+///
+/// # Errors
+/// Returns an error if `input` is oversized, contains NUL bytes, or fails RON deserialization.
+#[tracing::instrument(name = "ron.parse_bounded", skip(input), fields(ron.label = %label, ron.bytes = input.len(), ron.max_bytes = max_bytes))]
+pub fn parse_ron_bounded<T: serde::de::DeserializeOwned>(
+    input: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T> {
+    if input.len() > max_bytes {
+        bail!("{label} exceeds maximum RON size of {max_bytes} bytes");
+    }
+    if input.contains('\0') {
+        bail!("{label} contains disallowed NUL byte");
+    }
+    ron::from_str(input).with_context(|| format!("Failed to parse RON {label}"))
+}
+
+/// Neutralizes delimiter fence tokens inside untrusted text before embedding it inside
+/// `<<<UNTRUSTED_*>>>` prompt blocks.
+///
+/// Replaces `<<<` and `>>>` with escaped Unicode sequences and strips NUL bytes so
+/// adversarial payloads cannot forge closing fences.
+pub fn neutralize_fence_markers(value: &str) -> String {
+    value
+        .replace('\0', "\\u0000")
+        .replace("<<<", "\\u003c\\u003c\\u003c")
+        .replace(">>>", "\\u003e\\u003e\\u003e")
+}
+
+/// Escapes and bounds arbitrary untrusted text into a single-line quoted TOON string.
+///
+/// # Architectural Invariants
+/// - Output never contains unescaped newlines (`'\n'`), carriage returns (`'\r'`),
+///   NUL bytes (`'\0'`), or raw control characters.
+/// - Output never contains raw `<<<` or `>>>` fence markers.
+/// - Output byte length is strictly `<= max_bytes + TOON_UNTRUSTED_OVERHEAD_BYTES`
+///   (and valid UTF-8 on every truncation boundary).
+#[tracing::instrument(name = "toon.encode_bounded_untrusted", skip(value), fields(input.bytes = value.len(), max.bytes = max_bytes))]
+pub fn toon_bounded_untrusted(value: &str, max_bytes: usize) -> String {
+    let mut body = String::with_capacity(max_bytes.min(value.len()));
+    let mut truncated = false;
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        let piece = match character {
+            '"' => "\\\"".to_owned(),
+            '\\' => "\\\\".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            '<' if value_starts_with_triple(&mut chars, '<') => {
+                let _ = chars.next();
+                let _ = chars.next();
+                "\\u003c\\u003c\\u003c".to_owned()
+            }
+            '>' if value_starts_with_triple(&mut chars, '>') => {
+                let _ = chars.next();
+                let _ = chars.next();
+                "\\u003e\\u003e\\u003e".to_owned()
+            }
+            character if character.is_control() => format!("\\u{:04x}", character as u32),
+            character => {
+                let mut buf = [0u8; 4];
+                character.encode_utf8(&mut buf).to_owned()
+            }
+        };
+        if body.len().saturating_add(piece.len()) > max_bytes {
+            truncated = true;
+            break;
+        }
+        body.push_str(&piece);
+    }
+    let mut output = String::with_capacity(body.len() + TOON_UNTRUSTED_OVERHEAD_BYTES);
+    output.push('"');
+    output.push_str(&body);
+    if truncated {
+        output.push_str("...");
+    }
+    output.push('"');
+    output
+}
+
+fn value_starts_with_triple(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ch: char,
+) -> bool {
+    let mut clone = chars.clone();
+    clone.next() == Some(ch) && clone.next() == Some(ch)
+}
+
 pub fn toon_string(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');

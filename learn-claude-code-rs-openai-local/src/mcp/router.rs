@@ -32,21 +32,96 @@ const MAX_DESCRIPTION_BYTES: usize = 512;
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024;
 
+/// Maximum permitted byte length for a single MCP plugin, server, or tool identifier segment.
+pub const MAX_MCP_COMPONENT_BYTES: usize = 64;
+
+/// Maximum permitted byte length for an exposed `mcp__{plugin}__{server}__{tool}` name.
+pub const MAX_EXPOSED_TOOL_NAME_BYTES: usize = 128;
+
+/// Validated authoritative MCP tool identifier structured as `mcp__{plugin}__{server}__{tool}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct McpToolName {
+    plugin: String,
+    server: String,
+    tool: String,
+}
+
+impl McpToolName {
+    /// Constructs and validates an authoritative MCP tool identifier from its three segments.
+    ///
+    /// # Errors
+    /// Returns an error if any segment is empty, contains disallowed bytes or `__`,
+    /// exceeds [`MAX_MCP_COMPONENT_BYTES`], or if the combined name exceeds
+    /// [`MAX_EXPOSED_TOOL_NAME_BYTES`].
+    pub fn new(plugin: &str, server: &str, tool: &str) -> Result<Self> {
+        let _ = exposed_tool_name(plugin, server, tool)?;
+        Ok(Self {
+            plugin: plugin.to_owned(),
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+        })
+    }
+
+    /// Parses an exposed `mcp__{plugin}__{server}__{tool}` identifier strictly.
+    ///
+    /// # Errors
+    /// Returns an error if the prefix is not `mcp__`, the identifier does not contain
+    /// exactly three `__`-delimited valid segments, or any bound is violated.
+    pub fn parse(exposed: &str) -> Result<Self> {
+        anyhow::ensure!(
+            exposed.len() <= MAX_EXPOSED_TOOL_NAME_BYTES,
+            "MCP exposed tool name exceeds maximum length of {MAX_EXPOSED_TOOL_NAME_BYTES} bytes"
+        );
+        let rest = exposed
+            .strip_prefix("mcp__")
+            .context("MCP tool name must start with 'mcp__'")?;
+        let mut parts = rest.split("__");
+        let plugin = parts.next().context("MCP tool name is missing plugin")?;
+        let server = parts.next().context("MCP tool name is missing server")?;
+        let tool = parts.next().context("MCP tool name is missing tool")?;
+        anyhow::ensure!(
+            parts.next().is_none(),
+            "MCP tool name contains nested '__' segments"
+        );
+        Self::new(plugin, server, tool)
+    }
+
+    /// Returns the plugin segment.
+    pub fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    /// Returns the server segment.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Returns the remote tool segment.
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    /// Renders the canonical exposed `mcp__{plugin}__{server}__{tool}` string.
+    pub fn exposed_name(&self) -> String {
+        format!("mcp__{}__{}__{}", self.plugin, self.server, self.tool)
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct RegisteredMcpTool {
-    pub(crate) exposed_name: String,
-    pub(crate) plugin: String,
-    pub(crate) server_name: String,
-    pub(crate) tool_name: String,
-    pub(crate) risk: McpRisk,
-    pub(crate) transport: &'static str,
-    pub(crate) toon_signature: String,
-    pub(crate) description: String,
-    pub(crate) input_schema: String,
+pub struct RegisteredMcpTool {
+    pub exposed_name: String,
+    pub plugin: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub risk: McpRisk,
+    pub transport: &'static str,
+    pub toon_signature: String,
+    pub description: String,
+    pub input_schema: String,
     server: Arc<McpServer>,
 }
 
-pub(crate) struct McpToolRouter {
+pub struct McpToolRouter {
     manifest: McpManifest,
     servers: Vec<Arc<McpServer>>,
     registered: std::sync::RwLock<HashMap<String, RegisteredMcpTool>>,
@@ -180,19 +255,71 @@ impl McpToolRouter {
         }
         discovered.sort_by(|left, right| left.exposed_name.cmp(&right.exposed_name));
         let mut registry = HashMap::new();
-        for tool in discovered {
-            if registry
-                .insert(tool.exposed_name.clone(), tool.clone())
-                .is_some()
-            {
-                bail!("Duplicate exposed MCP tool name '{}'", tool.exposed_name);
-            }
-        }
+        insert_discovered_tools(&mut registry, discovered)?;
         *self
             .registered
             .write()
             .map_err(|error| anyhow::anyhow!("MCP tool registry is poisoned: {error}"))? = registry;
         Ok(())
+    }
+
+    /// Registers static `(plugin, server, tool)` descriptors through the authoritative
+    /// routing table and fails deterministically on invalid names or collisions.
+    ///
+    /// Returns the number of registered entries on success.
+    pub fn register_authoritative_names(&self, entries: &[(&str, &str, &str)]) -> Result<usize> {
+        let mut registry = HashMap::new();
+        for (plugin, server_name, tool_name) in entries {
+            let exposed_name = exposed_tool_name(plugin, server_name, tool_name)?;
+            let config = McpServerConfig {
+                name: (*server_name).to_owned(),
+                enabled: true,
+                command: "static-registry-check".to_owned(),
+                args: Vec::new(),
+                env: Default::default(),
+                connect_timeout_secs: 1,
+                call_timeout_secs: 1,
+                max_concurrency: 1,
+                max_failures: 1,
+                quarantine_backoff_secs: 1,
+                risk_default: McpRisk::High,
+            };
+            let server = Arc::new(McpServer::new(
+                config,
+                false,
+                Arc::new(HookDispatcher::disabled()),
+            ));
+            let record = RegisteredMcpTool {
+                exposed_name: exposed_name.clone(),
+                plugin: (*plugin).to_owned(),
+                server_name: (*server_name).to_owned(),
+                tool_name: (*tool_name).to_owned(),
+                risk: McpRisk::High,
+                transport: "stdio",
+                toon_signature: format!("{exposed_name}[1]{{}}:"),
+                description: String::new(),
+                input_schema: String::new(),
+                server,
+            };
+            if registry.insert(exposed_name.clone(), record).is_some() {
+                bail!("Duplicate exposed MCP tool name '{exposed_name}'");
+            }
+        }
+        let count = registry.len();
+        *self
+            .registered
+            .write()
+            .map_err(|error| anyhow::anyhow!("MCP tool registry is poisoned: {error}"))? = registry;
+        Ok(count)
+    }
+
+    /// Creates an empty router backed by default manifest settings for routing validation.
+    pub fn empty_for_routing() -> Self {
+        Self {
+            manifest: McpManifest::default(),
+            servers: Vec::new(),
+            registered: std::sync::RwLock::new(HashMap::new()),
+        }
     }
 
     fn register_tool(&self, server: Arc<McpServer>, tool: &Tool) -> Result<RegisteredMcpTool> {
@@ -246,7 +373,7 @@ impl McpToolRouter {
         })
     }
 
-    pub(crate) fn registered_tools(&self) -> Result<Vec<RegisteredMcpTool>> {
+    pub fn registered_tools(&self) -> Result<Vec<RegisteredMcpTool>> {
         let registry = self
             .registered
             .read()
@@ -256,7 +383,7 @@ impl McpToolRouter {
         Ok(tools)
     }
 
-    pub(crate) fn get(&self, exposed_name: &str) -> Result<Option<RegisteredMcpTool>> {
+    pub fn get(&self, exposed_name: &str) -> Result<Option<RegisteredMcpTool>> {
         self.registered
             .read()
             .map(|registry| registry.get(exposed_name).cloned())
@@ -564,10 +691,32 @@ impl McpServer {
     }
 }
 
-pub(crate) fn exposed_tool_name(plugin: &str, server: &str, tool: &str) -> Result<String> {
+fn insert_discovered_tools(
+    registry: &mut HashMap<String, RegisteredMcpTool>,
+    discovered: Vec<RegisteredMcpTool>,
+) -> Result<()> {
+    for tool in discovered {
+        if registry
+            .insert(tool.exposed_name.clone(), tool.clone())
+            .is_some()
+        {
+            bail!("Duplicate exposed MCP tool name '{}'", tool.exposed_name);
+        }
+    }
+    Ok(())
+}
+
+/// Validates and builds the canonical exposed MCP tool name `mcp__{plugin}__{server}__{tool}`.
+///
+/// # Errors
+/// Returns an error if any segment is empty, contains unsupported bytes or `__`,
+/// exceeds [`MAX_MCP_COMPONENT_BYTES`], or if the resulting identifier exceeds
+/// [`MAX_EXPOSED_TOOL_NAME_BYTES`].
+pub fn exposed_tool_name(plugin: &str, server: &str, tool: &str) -> Result<String> {
     for (component, label) in [(plugin, "plugin"), (server, "server"), (tool, "tool")] {
         anyhow::ensure!(
             !component.is_empty()
+                && component.len() <= MAX_MCP_COMPONENT_BYTES
                 && component
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -575,7 +724,12 @@ pub(crate) fn exposed_tool_name(plugin: &str, server: &str, tool: &str) -> Resul
             "Invalid MCP {label} name '{component}'"
         );
     }
-    Ok(format!("mcp__{plugin}__{server}__{tool}"))
+    let exposed = format!("mcp__{plugin}__{server}__{tool}");
+    anyhow::ensure!(
+        exposed.len() <= MAX_EXPOSED_TOOL_NAME_BYTES,
+        "Exposed MCP tool name exceeds maximum length of {MAX_EXPOSED_TOOL_NAME_BYTES} bytes"
+    );
+    Ok(exposed)
 }
 
 pub(crate) fn normalized_call_toon(

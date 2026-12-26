@@ -614,7 +614,7 @@ impl TeamMessageSystem {
         skip(self, message),
         fields(team.id = %message.team_id, msg.id = %message.id, msg.outcome = tracing::field::Empty)
     )]
-    pub(crate) fn receive(&self, message: TeamMessage) -> Result<bool> {
+    pub fn receive(&self, message: TeamMessage) -> Result<bool> {
         if message.id.trim().is_empty() {
             bail!("Received team message ID must not be empty");
         }
