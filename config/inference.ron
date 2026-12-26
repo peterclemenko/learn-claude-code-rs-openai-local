@@ -1,0 +1,52 @@
+// ============================================================================
+// Inference Profile Switcher Configuration (RON)
+// Project: learn-claude-code-rs-openai-local
+//
+// Swap `active_profile` to switch between local GPU (Ollama / llama.cpp),
+// Local LLM Server (id6757007308), and ai.local (id6741479958) without
+// altering s15 transports, s17 workers, s18 worktrees, s19 MCP routing, or
+// ACP stdio framing.
+// ============================================================================
+
+InferenceConfig(
+    active_profile: "local_gpu",
+    profiles: {
+        "local_gpu": InferenceProfile(
+            kind: OpenAiCompatible,
+            base_url: "http://localhost:11434/v1",
+            api_style: OpenAi,
+            model: Some("igorls/gemma-4-E4B-it-heretic-GGUF"),
+            auth_env: None,
+            request_timeout_secs: 120,
+            supports_tools: true,
+            retry_after_header: false,
+            daily_quota_guard: None,
+        ),
+        "iOS_local_llm_server": InferenceProfile(
+            kind: iOSLocalLlmServer,
+            base_url: "http://127.0.0.1:8080/v1",
+            api_style: OpenAiOrOllama,
+            // Local LLM Server (id6757007308) serves Apple's built-in Apple
+            // Intelligence model; `model: None` is permitted and uses the
+            // server's fixed identifier when a request payload requires one.
+            model: None,
+            auth_env: Some("APPLE_LOCAL_LLM_SERVER_TOKEN"),
+            request_timeout_secs: 120,
+            supports_tools: false,
+            retry_after_header: true,
+            daily_quota_guard: Some(500),
+        ),
+        "ios_ai_local": InferenceProfile(
+            kind: iOSAiLocal,
+            base_url: "http://127.0.0.1:8081/v1",
+            api_style: OpenAi,
+            // ai.local (id6741479958) requires the exact installed model ID.
+            model: Some("gemma-4-e2b-it-4bit"),
+            auth_env: Some("APPLE_AI_LOCAL_TOKEN"),
+            request_timeout_secs: 120,
+            supports_tools: false,
+            retry_after_header: false,
+            daily_quota_guard: None,
+        ),
+    },
+)

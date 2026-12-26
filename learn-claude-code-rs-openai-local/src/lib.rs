@@ -13,6 +13,7 @@ mod context_window;
 pub mod cron;
 pub mod error_recovery;
 pub mod hooks;
+pub mod inference;
 pub mod mcp;
 pub mod memory;
 pub mod permission;

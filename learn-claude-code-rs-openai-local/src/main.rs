@@ -31,6 +31,10 @@ struct Args {
     #[arg(long, default_value = "config/compaction.ron")]
     compaction_config: PathBuf,
 
+    /// Optional path to the RON inference profile switcher configuration
+    #[arg(long)]
+    inference_config: Option<PathBuf>,
+
     /// Prompt to send without starting the interactive session
     #[arg(short, long)]
     prompt: Option<String>,
@@ -140,12 +144,37 @@ async fn run() -> Result<()> {
         prompt_dir,
         &prompt_config.default_prompt,
     )?);
-    let agent = Agent::new_with_prompts(
-        config.clone(),
-        Arc::clone(&todo_state),
-        compaction_config.clone(),
-        Arc::clone(&prompt_manager),
-    )?;
+    let agent = match args.inference_config.as_deref() {
+        Some(path) => {
+            let inference =
+                learn_claude_code_rs_openai_local::inference::InferenceConfig::load(path)?;
+            Agent::new_with_prompts_and_inference(
+                config.clone(),
+                Arc::clone(&todo_state),
+                compaction_config.clone(),
+                Arc::clone(&prompt_manager),
+                &inference,
+            )?
+        }
+        None if std::path::Path::new("config/inference.ron").exists() => {
+            let inference = learn_claude_code_rs_openai_local::inference::InferenceConfig::load(
+                "config/inference.ron",
+            )?;
+            Agent::new_with_prompts_and_inference(
+                config.clone(),
+                Arc::clone(&todo_state),
+                compaction_config.clone(),
+                Arc::clone(&prompt_manager),
+                &inference,
+            )?
+        }
+        None => Agent::new_with_prompts(
+            config.clone(),
+            Arc::clone(&todo_state),
+            compaction_config.clone(),
+            Arc::clone(&prompt_manager),
+        )?,
+    };
     if let Some(prompt_name) = config.active_prompt.as_deref() {
         prompt_manager
             .select_prompt(prompt_name, PromptChangeSource::Config)

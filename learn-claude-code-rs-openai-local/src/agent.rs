@@ -139,20 +139,52 @@ impl Agent {
         compaction_config: CompactionConfig,
         prompts: Arc<PromptManager>,
     ) -> Result<Self> {
+        let inference = crate::inference::InferenceConfig::from_legacy_agent_config(&config);
+        Self::new_with_prompts_and_inference(
+            config,
+            todo_state,
+            compaction_config,
+            prompts,
+            &inference,
+        )
+    }
+
+    /// Builds an [`Agent`] wired to the active profile from an [`crate::inference::InferenceConfig`].
+    ///
+    /// # Errors
+    /// Fails closed if the active profile fails validation or its `auth_env` variable is unset/empty.
+    pub fn new_with_prompts_and_inference(
+        mut config: AgentRonConfig,
+        todo_state: Arc<Mutex<TodoState>>,
+        compaction_config: CompactionConfig,
+        prompts: Arc<PromptManager>,
+        inference_config: &crate::inference::InferenceConfig,
+    ) -> Result<Self> {
         compaction_config.validate()?;
+        inference_config.validate()?;
+        let (profile_name, profile) = inference_config.active()?;
+        config.model = profile.resolved_model().to_owned();
+        config.base_url = profile.base_url.clone();
         let memory_config = MemorySystemConfig::load_or_default("config/memory.ron")?;
         let memory = build_memory_from_config(&memory_config)?;
         let task_config = TaskSystemConfig::load_or_default("config/tasks.ron")?;
         let tasks = build_task_system_from_config(&task_config)?;
         let context_window_provider =
             Arc::new(OllamaContextWindowProvider::new(&config.ollama_base_url));
-        let client = Arc::new(OpenAiChatCompletionClient {
-            client: Client::with_config(
-                OpenAIConfig::new()
-                    .with_api_base(&config.base_url)
-                    .with_api_key(&config.api_key),
-            ),
-        });
+        let client: Arc<dyn ChatCompletionClient> = if profile_name == "legacy_agent" {
+            Arc::new(OpenAiChatCompletionClient {
+                client: Client::with_config(
+                    OpenAIConfig::new()
+                        .with_api_base(&config.base_url)
+                        .with_api_key(&config.api_key),
+                ),
+            })
+        } else {
+            Arc::new(crate::inference::ProfiledInferenceClient::from_profile(
+                profile_name,
+                profile.clone(),
+            )?)
+        };
         Self::new_with_chat_client_and_compaction(
             config,
             todo_state,
@@ -757,6 +789,7 @@ impl Agent {
             .build()?;
 
         let mut provider_attempt = 0;
+        let mut rate_limit_yields = 0u32;
         let mut previous_failure: Option<(ErrorKind, String, u32)> = None;
         let response = loop {
             let result = self
@@ -800,6 +833,24 @@ impl Agent {
                     break response;
                 }
                 Err(error) => {
+                    if let crate::inference::InferenceCooldownDecision::Yield { retry_after } =
+                        crate::inference::classify_cooldown(&error)
+                    {
+                        rate_limit_yields = rate_limit_yields.saturating_add(1);
+                        if rate_limit_yields > crate::inference::MAX_RATE_LIMIT_YIELDS {
+                            return Err(error)
+                                .context("Inference rate-limit cooldown yield budget exhausted");
+                        }
+                        warn!(
+                            inference.model = %self.config.model,
+                            inference.status = 429i64,
+                            inference.retry_after_ms = retry_after.as_millis() as i64,
+                            cooldown.yield_count = rate_limit_yields,
+                            "Yielding on HTTP 429 Retry-After without burning max_attempts"
+                        );
+                        tokio::time::sleep(retry_after).await;
+                        continue;
+                    }
                     provider_attempt += 1;
                     let kind = ErrorKind::classify_provider_error(&error);
                     let action = self.recovery.provider_action(kind, provider_attempt);
