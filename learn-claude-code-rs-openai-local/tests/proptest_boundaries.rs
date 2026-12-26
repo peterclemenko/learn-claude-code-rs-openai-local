@@ -224,6 +224,14 @@ proptest! {
         ]);
         prop_assert!(dup.is_err());
         prop_assert_eq!(router.registered_tools().unwrap().len(), 1);
+
+        // Delimiter-splitting collision attempts must also fail closed without mutating state.
+        let split_collision = router.register_authoritative_names(&[
+            ("a__b", "c", "d"),
+            ("a", "b__c", "d"),
+        ]);
+        prop_assert!(split_collision.is_err());
+        prop_assert_eq!(router.registered_tools().unwrap().len(), 1);
     }
 
     #[test]
@@ -327,17 +335,27 @@ proptest! {
 
     #[test]
     fn ron_manifests_fail_closed_on_malformed_truncated_and_nul_inputs(raw in any::<String>()) {
-        let corrupted = format!("{raw}\0(");
         let base_dir = Path::new(".");
-        prop_assert!(McpManifest::parse_ron(&corrupted, base_dir).is_err());
-        prop_assert!(parse_ron_bounded::<AgentRonConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "agent").is_err());
-        prop_assert!(parse_ron_bounded::<CompactionConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "compaction").is_err());
-        prop_assert!(parse_ron_bounded::<TeamSystemConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "teams").is_err());
-        prop_assert!(parse_ron_bounded::<WorktreeBridgeConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "bridge").is_err());
-        prop_assert!(parse_ron_bounded::<TaskSystemConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "tasks").is_err());
-        prop_assert!(parse_ron_bounded::<MemorySystemConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "memory").is_err());
-        prop_assert!(parse_ron_bounded::<CronConfig>(&corrupted, MAX_RON_MANIFEST_BYTES, "cron").is_err());
-        prop_assert!(parse_ron_bounded::<SwarmDispatch>(&corrupted, MAX_RON_MANIFEST_BYTES, "acp_dispatch").is_err());
+
+        // 1. Truncated / malformed non-NUL input exercises ron::from_str directly.
+        let truncated = format!("(plugin: \"local\", servers: [{raw}");
+        prop_assert!(McpManifest::parse_ron(&truncated, base_dir).is_err());
+        prop_assert!(parse_ron_bounded::<AgentRonConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "agent").is_err());
+        prop_assert!(parse_ron_bounded::<CompactionConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "compaction").is_err());
+        prop_assert!(parse_ron_bounded::<TeamSystemConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "teams").is_err());
+        prop_assert!(parse_ron_bounded::<WorktreeBridgeConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "bridge").is_err());
+        prop_assert!(parse_ron_bounded::<TaskSystemConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "tasks").is_err());
+        prop_assert!(parse_ron_bounded::<MemorySystemConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "memory").is_err());
+        prop_assert!(parse_ron_bounded::<CronConfig>(&truncated, MAX_RON_MANIFEST_BYTES, "cron").is_err());
+        prop_assert!(parse_ron_bounded::<SwarmDispatch>(&truncated, MAX_RON_MANIFEST_BYTES, "acp_dispatch").is_err());
+
+        // 2. NUL-injected input fails closed before deserialization.
+        let with_nul = format!("{raw}\0(");
+        prop_assert!(McpManifest::parse_ron(&with_nul, base_dir).is_err());
+        prop_assert!(parse_ron_bounded::<AgentRonConfig>(&with_nul, MAX_RON_MANIFEST_BYTES, "agent").is_err());
+        prop_assert!(parse_ron_bounded::<TeamSystemConfig>(&with_nul, MAX_RON_MANIFEST_BYTES, "teams").is_err());
+        prop_assert!(parse_ron_bounded::<WorktreeBridgeConfig>(&with_nul, MAX_RON_MANIFEST_BYTES, "bridge").is_err());
+        prop_assert!(parse_ron_bounded::<SwarmDispatch>(&with_nul, MAX_RON_MANIFEST_BYTES, "acp_dispatch").is_err());
     }
 
     #[test]
