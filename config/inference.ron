@@ -36,7 +36,7 @@ InferenceConfig(
             retry_after_header: true,
             daily_quota_guard: Some(500),
         ),
-        "ios_ai_local": InferenceProfile(
+        "iOS_ai_local": InferenceProfile(
             kind: iOSAiLocal,
             base_url: "http://127.0.0.1:8081/v1",
             api_style: OpenAi,
