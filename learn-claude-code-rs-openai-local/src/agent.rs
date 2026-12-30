@@ -851,6 +851,18 @@ impl Agent {
                         tokio::time::sleep(retry_after).await;
                         continue;
                     }
+                    if let Some(unreachable) =
+                        crate::inference::EndpointUnreachableError::from_error(&error)
+                    {
+                        warn!(
+                            inference.profile = %unreachable.profile,
+                            inference.kind = unreachable.kind.as_str(),
+                            inference.endpoint = %unreachable.endpoint,
+                            error.kind = "endpoint_unreachable",
+                            "Inference endpoint unreachable without burning max_attempts"
+                        );
+                        return Err(error);
+                    }
                     provider_attempt += 1;
                     let kind = ErrorKind::classify_provider_error(&error);
                     let action = self.recovery.provider_action(kind, provider_attempt);

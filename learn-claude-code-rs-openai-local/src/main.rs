@@ -196,7 +196,9 @@ async fn run() -> Result<()> {
         run_repl(&agent, &config).await
     };
 
-    telemetry.shutdown()?;
+    if let Err(err) = telemetry.shutdown() {
+        tracing::warn!(error = %err, "Failed to flush OpenTelemetry spans during shutdown");
+    }
     result
 }
 

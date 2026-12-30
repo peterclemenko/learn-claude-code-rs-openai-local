@@ -12,7 +12,7 @@ build:
 
 # Run the application
 run:
-    nix develop --command bash -c 'cargo build --workspace && exec env SSL_CERT_FILE="$SSL_CERT_FILE" SYSTEM_CERT_FILE="$SYSTEM_CERT_FILE" SSL_CERT_DIR="$SSL_CERT_DIR" ./target/debug/learn-claude-code-rs-openai-local'
+    nix develop --command bash -c 'cargo build --workspace && exec env SSL_CERT_FILE="$SSL_CERT_FILE" SYSTEM_CERT_FILE="$SYSTEM_CERT_FILE" SSL_CERT_DIR="$SSL_CERT_DIR" APPLE_AI_LOCAL_TOKEN="${APPLE_AI_LOCAL_TOKEN:-local-ai}" ./target/debug/learn-claude-code-rs-openai-local'
 
 # Run the full workspace test suite
 test:

@@ -11,7 +11,7 @@
 //! - Releases internal quota locks before any async await or hook callback.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt, fs,
     path::Path,
     sync::{Arc, Mutex},
@@ -32,7 +32,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{Instrument, info_span, instrument, warn};
+use tracing::{Instrument, error, info, info_span, instrument, warn};
 
 use crate::{
     agent::ChatCompletionClient,
@@ -41,6 +41,15 @@ use crate::{
 
 /// Fixed identifier sent when [`InferenceProfileKind::AppleLocalLlmServer`] omits `model`.
 pub const APPLE_INTELLIGENCE_FIXED_MODEL_ID: &str = "apple-intelligence";
+
+/// Plain-text-only Apple Foundation Model identifier in `ai.local`.
+pub const APPLE_FOUNDATION_MODEL_ID: &str = "apple-foundation-model";
+
+/// Maximum permitted length for an OpenAI-compatible function/tool name (`^[A-Za-z0-9_-]{1,64}$`).
+pub const MAX_OPENAI_TOOL_NAME_BYTES: usize = 64;
+
+/// Maximum permitted number of `stop` sequences in OpenAI `/v1/*` chat completion requests.
+pub const MAX_OPENAI_STOP_SEQUENCES: usize = 4;
 
 /// Default cooldown when an HTTP `429` omits a parseable `Retry-After` header.
 pub const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
@@ -382,6 +391,82 @@ pub fn classify_cooldown(error: &anyhow::Error) -> InferenceCooldownDecision {
     }
 }
 
+/// Structured unreachable-endpoint error for TCP connect / `Connection refused` failures.
+///
+/// Callers in `agent::request_turn` and `s17` workers surface this cleanly as an
+/// unreachable-endpoint diagnostic without burning `max_attempts` or quarantining
+/// `s18` worktree lanes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointUnreachableError {
+    /// Active inference profile name.
+    pub profile: String,
+    /// Backend kind for the unreachable endpoint.
+    pub kind: InferenceProfileKind,
+    /// Target HTTP endpoint URL.
+    pub endpoint: String,
+    /// Concise connection diagnostic.
+    pub message: String,
+}
+
+impl EndpointUnreachableError {
+    /// Extracts an [`EndpointUnreachableError`] from an `anyhow::Error` chain, if present.
+    pub fn from_error(error: &anyhow::Error) -> Option<&Self> {
+        error.downcast_ref::<Self>()
+    }
+}
+
+impl fmt::Display for EndpointUnreachableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "inference endpoint unreachable (profile={}, kind={}, endpoint={}): {}",
+            self.profile,
+            self.kind.as_str(),
+            self.endpoint,
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for EndpointUnreachableError {}
+
+/// Returns `true` when `error` represents an unreachable inference endpoint (`Connect` / `Connection refused`).
+pub fn is_endpoint_unreachable(error: &anyhow::Error) -> bool {
+    EndpointUnreachableError::from_error(error).is_some()
+}
+
+/// Normalizes an OpenAI-compatible tool name to match `^[A-Za-z0-9_-]{1,64}$`.
+///
+/// Disallowed characters are replaced with `_`, and names exceeding 64 bytes are
+/// deterministically shortened using an 8-hex-digit FNV-1a suffix so `mcp__...`
+/// identifiers remain unique and valid on `/v1/chat/completions`.
+pub fn normalize_openai_tool_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    ensure!(!trimmed.is_empty(), "OpenAI tool name must not be empty");
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.len() <= MAX_OPENAI_TOOL_NAME_BYTES {
+        return Ok(sanitized);
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in trimmed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let suffix = format!("_{:08x}", (hash & 0xffff_ffff) as u32);
+    let prefix_len = MAX_OPENAI_TOOL_NAME_BYTES - suffix.len();
+    Ok(format!("{}{}", &sanitized[..prefix_len], suffix))
+}
+
 #[derive(Debug)]
 struct QuotaState {
     day: String,
@@ -522,6 +607,19 @@ impl ProfiledInferenceClient {
         Self::build_with_token(profile_name, profile, auth_token)
     }
 
+    #[instrument(
+        name = "inference.client_init",
+        skip(profile, auth_token),
+        fields(
+            otel.kind = "client",
+            inference.profile = %profile_name,
+            inference.kind = profile.kind.as_str(),
+            inference.base_url = %profile.base_url,
+            inference.api_style = profile.api_style.as_str(),
+            inference.model = %profile.resolved_model(),
+            inference.supports_tools = profile.supports_tools
+        )
+    )]
     fn build_with_token(
         profile_name: String,
         profile: InferenceProfile,
@@ -531,12 +629,23 @@ impl ProfiledInferenceClient {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let has_auth = auth_token.is_some();
         if let Some(token) = auth_token {
             let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .context("Invalid Bearer token header value")?;
             value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
         }
+        info!(
+            inference.profile = %profile_name,
+            inference.kind = profile.kind.as_str(),
+            inference.base_url = %profile.base_url,
+            inference.api_style = profile.api_style.as_str(),
+            inference.model = %profile.resolved_model(),
+            inference.supports_tools = profile.supports_tools,
+            inference.has_auth = has_auth,
+            "Initialized inference profile client"
+        );
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(profile.request_timeout_secs))
             .default_headers(headers)
@@ -605,19 +714,89 @@ impl ProfiledInferenceClient {
         quota_remaining: Option<u32>,
     ) -> Result<(StatusCode, HeaderMap, String)> {
         let headers = self.inject_trace_headers(HeaderMap::new());
-        let response = self
+        let span = tracing::Span::current();
+        span.record("url.full", endpoint);
+        if let Ok(parsed_url) = reqwest::Url::parse(endpoint)
+            && let Some(host) = parsed_url.host_str()
+        {
+            span.record("server.address", host);
+        }
+        let message_count = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let tool_count = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        info!(
+            inference.profile = %self.profile_name,
+            inference.endpoint = %endpoint,
+            inference.model = %self.profile.resolved_model(),
+            inference.message_count = message_count,
+            inference.tool_count = tool_count,
+            "Sending inference HTTP request"
+        );
+        let response = match self
             .http
             .post(endpoint)
             .headers(headers)
             .json(body)
             .send()
             .await
-            .with_context(|| {
-                format!(
-                    "Inference HTTP request failed for profile '{}' ({})",
-                    self.profile_name, endpoint
-                )
-            })?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let is_connect = err.is_connect();
+                let is_timeout = err.is_timeout();
+                let full_err = format!("{:#}", anyhow::Error::new(err));
+                let err_chain = full_err.to_ascii_lowercase();
+                if is_connect
+                    || err_chain.contains("connection refused")
+                    || err_chain.contains("failed to lookup address")
+                    || err_chain.contains("dns error")
+                {
+                    span.record("otel.status_code", "ERROR");
+                    span.record("error.kind", "endpoint_unreachable");
+                    span.record("error.type", "endpoint_unreachable");
+                    span.record("error.message", full_err.as_str());
+                    error!(
+                        inference.profile = %self.profile_name,
+                        inference.kind = self.profile.kind.as_str(),
+                        inference.endpoint = %endpoint,
+                        error.kind = "endpoint_unreachable",
+                        error.type = "endpoint_unreachable",
+                        error.message = %full_err,
+                        "Inference endpoint unreachable; verify base_url in config/inference.ron, confirm the server is running/listening, or test connectivity with curl"
+                    );
+                    return Err(anyhow::Error::new(EndpointUnreachableError {
+                        profile: self.profile_name.clone(),
+                        kind: self.profile.kind,
+                        endpoint: endpoint.to_owned(),
+                        message: format!(
+                            "{full_err} (check base_url in config/inference.ron and verify the server is listening)"
+                        ),
+                    }));
+                }
+                span.record("otel.status_code", "ERROR");
+                span.record("error.kind", "http_transport_error");
+                span.record("error.type", "http_transport_error");
+                span.record("error.message", full_err.as_str());
+                warn!(
+                    inference.profile = %self.profile_name,
+                    inference.endpoint = %endpoint,
+                    error.is_timeout = is_timeout,
+                    error.type = "http_transport_error",
+                    error.message = %full_err,
+                    "Inference HTTP transport request failed"
+                );
+                bail!(
+                    "Inference HTTP request failed for profile '{}' ({}): {full_err}",
+                    self.profile_name,
+                    endpoint
+                );
+            }
+        };
         let status = response.status();
         let resp_headers = response.headers().clone();
         let text = response
@@ -662,15 +841,87 @@ impl ProfiledInferenceClient {
     }
 
     fn build_openai_payload(&self, request: &CreateChatCompletionRequest) -> Result<Value> {
+        let (payload, _) = self.build_openai_payload_with_aliases(request)?;
+        Ok(payload)
+    }
+
+    fn build_openai_payload_with_aliases(
+        &self,
+        request: &CreateChatCompletionRequest,
+    ) -> Result<(Value, HashMap<String, String>)> {
         let mut value =
             serde_json::to_value(request).context("Failed to serialize OpenAI request payload")?;
         let obj = value
             .as_object_mut()
             .context("OpenAI chat request must serialize to a JSON object")?;
-        obj.insert(
-            "model".to_owned(),
-            Value::String(self.profile.resolved_model().to_owned()),
-        );
+        let model = self.profile.resolved_model().to_owned();
+        obj.insert("model".to_owned(), Value::String(model.clone()));
+
+        // Strip legacy/non-standard fields on OpenAI /v1/* requests.
+        obj.remove("functions");
+        obj.remove("function_call");
+
+        // Enforce `stop` length <= 4 strings on /v1/*.
+        if let Some(stop) = obj.get("stop") {
+            match stop {
+                Value::Array(items) => {
+                    ensure!(
+                        items.len() <= MAX_OPENAI_STOP_SEQUENCES,
+                        "OpenAI /v1/* request 'stop' sequence must contain at most {MAX_OPENAI_STOP_SEQUENCES} strings (got {})",
+                        items.len()
+                    );
+                    ensure!(
+                        items.iter().all(Value::is_string),
+                        "OpenAI /v1/* request 'stop' array entries must be strings"
+                    );
+                }
+                Value::String(_) | Value::Null => {}
+                _ => bail!("OpenAI /v1/* request 'stop' must be a string or array of strings"),
+            }
+        }
+
+        let is_apple_foundation_model = model == APPLE_FOUNDATION_MODEL_ID;
+        if is_apple_foundation_model {
+            obj.remove("tools");
+            obj.remove("tool_choice");
+            if let Some(Value::Array(messages)) = obj.get_mut("messages") {
+                for message in messages.iter_mut() {
+                    if let Some(content) = message.get_mut("content")
+                        && let Some(parts) = content.as_array()
+                    {
+                        let mut text_parts = Vec::new();
+                        for part in parts {
+                            let part_type = part.get("type").and_then(Value::as_str);
+                            if matches!(part_type, Some("image_url" | "input_image"))
+                                || part.get("image_url").is_some()
+                            {
+                                bail!(
+                                    "Model '{APPLE_FOUNDATION_MODEL_ID}' is plain-text only and does not support image inputs"
+                                );
+                            }
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                text_parts.push(text.to_owned());
+                            }
+                        }
+                        *content = Value::String(text_parts.join("\n"));
+                    }
+                }
+                let final_non_system_role = messages
+                    .iter()
+                    .rev()
+                    .filter_map(|msg| msg.get("role").and_then(Value::as_str))
+                    .find(|role| !matches!(*role, "system" | "developer"));
+                ensure!(
+                    final_non_system_role == Some("user"),
+                    "Model '{APPLE_FOUNDATION_MODEL_ID}' requires the final non-system message to be a 'user' turn"
+                );
+            } else {
+                bail!("Model '{APPLE_FOUNDATION_MODEL_ID}' requires at least one 'user' message");
+            }
+            return Ok((value, HashMap::new()));
+        }
+
+        let mut tool_aliases = HashMap::new();
         if !self.profile.supports_tools {
             let tool_names = extract_tool_names(obj.get("tools"));
             obj.remove("tools");
@@ -686,8 +937,31 @@ impl ProfiledInferenceClient {
                     serde_json::to_value(ChatCompletionRequestMessage::User(fallback_msg))?;
                 messages.push(fallback_json);
             }
+        } else {
+            if let Some(Value::Array(tools)) = obj.get_mut("tools") {
+                for tool in tools.iter_mut() {
+                    if let Some(name_val) = tool.get_mut("function").and_then(|f| f.get_mut("name"))
+                        && let Some(original) = name_val.as_str().map(str::to_owned)
+                    {
+                        let normalized = normalize_openai_tool_name(&original)?;
+                        if normalized != original {
+                            tool_aliases.insert(normalized.clone(), original);
+                            *name_val = Value::String(normalized);
+                        }
+                    }
+                }
+            }
+            if let Some(choice_name) = obj
+                .get_mut("tool_choice")
+                .and_then(|tc| tc.get_mut("function"))
+                .and_then(|f| f.get_mut("name"))
+                && let Some(original) = choice_name.as_str().map(str::to_owned)
+            {
+                let normalized = normalize_openai_tool_name(&original)?;
+                *choice_name = Value::String(normalized);
+            }
         }
-        Ok(value)
+        Ok((value, tool_aliases))
     }
 
     fn build_ollama_payload(&self, request: &CreateChatCompletionRequest) -> Result<Value> {
@@ -709,9 +983,36 @@ impl ProfiledInferenceClient {
         Ok(payload)
     }
 
-    fn parse_openai_response(&self, body: &str) -> Result<CreateChatCompletionResponse> {
+    fn parse_openai_response(
+        &self,
+        body: &str,
+        tool_aliases: &HashMap<String, String>,
+    ) -> Result<CreateChatCompletionResponse> {
+        if let Ok(raw) = serde_json::from_str::<Value>(body)
+            && let Some(cached_tokens) = raw
+                .get("usage")
+                .and_then(|usage| usage.get("prompt_tokens_details"))
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        {
+            tracing::Span::current().record("inference.cached_tokens", cached_tokens as i64);
+        }
+
         let mut response: CreateChatCompletionResponse = serde_json::from_str(body)
             .context("Failed to parse OpenAI-compatible chat completion response")?;
+        if !tool_aliases.is_empty() {
+            for choice in &mut response.choices {
+                if let Some(calls) = choice.message.tool_calls.as_mut() {
+                    for call in calls {
+                        if let ChatCompletionMessageToolCalls::Function(func_call) = call
+                            && let Some(original) = tool_aliases.get(&func_call.function.name)
+                        {
+                            func_call.function.name = original.clone();
+                        }
+                    }
+                }
+            }
+        }
         if !self.profile.supports_tools {
             for choice in &mut response.choices {
                 if choice.message.tool_calls.as_ref().is_none_or(Vec::is_empty)
@@ -793,32 +1094,42 @@ impl ChatCompletionClient for ProfiledInferenceClient {
         let model = self.profile.resolved_model();
         let span = info_span!(
             "inference.request",
+            otel.kind = "client",
+            otel.status_code = tracing::field::Empty,
+            server.address = tracing::field::Empty,
+            url.full = tracing::field::Empty,
             inference.profile = %self.profile_name,
             inference.kind = self.profile.kind.as_str(),
             inference.model = %model,
             inference.status = tracing::field::Empty,
             inference.retry_after_ms = tracing::field::Empty,
             inference.quota_remaining = tracing::field::Empty,
+            inference.cached_tokens = tracing::field::Empty,
+            error.kind = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+            error.message = tracing::field::Empty,
         );
         async move {
             let quota_remaining = self.quota_guard.as_ref().map(|g| g.record_request());
-            let (status, headers, body, used_ollama) = match self.profile.api_style {
+            let (status, headers, body, used_ollama, tool_aliases) = match self.profile.api_style {
                 InferenceApiStyle::OpenAi => {
-                    let payload = self.build_openai_payload(&request)?;
+                    let (payload, tool_aliases) =
+                        self.build_openai_payload_with_aliases(&request)?;
                     let (status, headers, body) = self
                         .send_json(&self.openai_endpoint(), &payload, quota_remaining)
                         .await?;
-                    (status, headers, body, false)
+                    (status, headers, body, false, tool_aliases)
                 }
                 InferenceApiStyle::Ollama => {
                     let payload = self.build_ollama_payload(&request)?;
                     let (status, headers, body) = self
                         .send_json(&self.ollama_endpoint(), &payload, quota_remaining)
                         .await?;
-                    (status, headers, body, true)
+                    (status, headers, body, true, HashMap::new())
                 }
                 InferenceApiStyle::OpenAiOrOllama => {
-                    let payload = self.build_openai_payload(&request)?;
+                    let (payload, tool_aliases) =
+                        self.build_openai_payload_with_aliases(&request)?;
                     let (status, headers, body) = self
                         .send_json(&self.openai_endpoint(), &payload, quota_remaining)
                         .await?;
@@ -830,28 +1141,47 @@ impl ChatCompletionClient for ProfiledInferenceClient {
                         let (status, headers, body) = self
                             .send_json(&self.ollama_endpoint(), &ollama_payload, quota_remaining)
                             .await?;
-                        (status, headers, body, true)
+                        (status, headers, body, true, HashMap::new())
                     } else {
-                        (status, headers, body, false)
+                        (status, headers, body, false, tool_aliases)
                     }
                 }
             };
 
             if status == StatusCode::TOO_MANY_REQUESTS {
+                warn!(
+                    inference.profile = %self.profile_name,
+                    inference.status = status.as_u16(),
+                    "Inference endpoint returned HTTP 429 Too Many Requests"
+                );
                 return Err(self.handle_rate_limit(status, &headers, &body));
             }
             if !status.is_success() {
+                let preview: String = body.chars().take(240).collect();
+                let current_span = tracing::Span::current();
+                current_span.record("otel.status_code", "ERROR");
+                current_span.record("error.type", "http_status_error");
+                current_span.record("error.message", preview.as_str());
+                error!(
+                    inference.profile = %self.profile_name,
+                    inference.kind = self.profile.kind.as_str(),
+                    inference.model = %model,
+                    inference.status = status.as_u16(),
+                    error.type = "http_status_error",
+                    response.preview = %preview,
+                    "Inference endpoint returned non-success HTTP status"
+                );
                 bail!(
                     "Inference profile '{}' returned HTTP {}: {}",
                     self.profile_name,
                     status.as_u16(),
-                    body.chars().take(240).collect::<String>()
+                    preview
                 );
             }
             if used_ollama {
                 self.parse_ollama_response(&body)
             } else {
-                self.parse_openai_response(&body)
+                self.parse_openai_response(&body, &tool_aliases)
             }
         }
         .instrument(span)
@@ -872,8 +1202,9 @@ mod tests {
     use std::{path::Path, time::Duration};
 
     use async_openai::types::chat::{
-        ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs,
-        ChatCompletionRequestUserMessageArgs, ChatCompletionTool, ChatCompletionTools,
+        ChatCompletionMessageToolCalls, ChatCompletionRequestMessage,
+        ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
+        ChatCompletionTool, ChatCompletionTools, CreateChatCompletionRequest,
         CreateChatCompletionRequestArgs, FunctionObject,
     };
     use opentelemetry::trace::TracerProvider as _;
@@ -976,7 +1307,14 @@ mod tests {
     #[test]
     fn parses_repository_inference_ron_and_switches_active_profile() {
         let raw = repository_inference_ron();
-        let gpu = InferenceConfig::parse_ron(&raw).unwrap();
+        let initial = InferenceConfig::parse_ron(&raw).unwrap();
+        let active_key = initial.active_profile.clone();
+
+        let gpu_raw = raw.replace(
+            &format!("active_profile: \"{active_key}\""),
+            "active_profile: \"local_gpu\"",
+        );
+        let gpu = InferenceConfig::parse_ron(&gpu_raw).unwrap();
         assert_eq!(gpu.active_profile, "local_gpu");
         assert_eq!(
             gpu.active().unwrap().1.kind,
@@ -984,30 +1322,28 @@ mod tests {
         );
 
         let apple_server_raw = raw.replace(
-            "active_profile: \"local_gpu\"",
-            "active_profile: \"apple_local_llm_server\"",
+            &format!("active_profile: \"{active_key}\""),
+            "active_profile: \"iOS_local_llm_server\"",
         );
         let apple_server = InferenceConfig::parse_ron(&apple_server_raw).unwrap();
         let (name, profile) = apple_server.active().unwrap();
-        assert_eq!(name, "apple_local_llm_server");
+        assert_eq!(name, "iOS_local_llm_server");
         assert_eq!(profile.kind, InferenceProfileKind::AppleLocalLlmServer);
-        assert!(profile.model.is_none());
-        assert_eq!(profile.resolved_model(), APPLE_INTELLIGENCE_FIXED_MODEL_ID);
+        assert_eq!(profile.resolved_model(), "permissive");
         assert!(!profile.supports_tools);
         assert!(profile.retry_after_header);
 
         let ai_local_raw = raw.replace(
-            "active_profile: \"local_gpu\"",
-            "active_profile: \"apple_ai_local\"",
+            &format!("active_profile: \"{active_key}\""),
+            "active_profile: \"iOS_ai_local\"",
         );
         let ai_local = InferenceConfig::parse_ron(&ai_local_raw).unwrap();
         let (name, profile) = ai_local.active().unwrap();
-        assert_eq!(name, "apple_ai_local");
+        assert_eq!(name, "iOS_ai_local");
         assert_eq!(profile.kind, InferenceProfileKind::AppleAiLocal);
-        assert_eq!(
-            profile.resolved_model(),
-            "deadbydawn101/gemma-4-E2B-Heretic-Uncensored-mlx-4bit"
-        );
+        assert_eq!(profile.api_style, InferenceApiStyle::OpenAi);
+        assert!(profile.supports_tools);
+        assert_eq!(profile.resolved_model(), "gemma-4-e2b-it-4bit");
     }
 
     #[test]
@@ -1335,6 +1671,305 @@ mod tests {
         assert_eq!(
             response.choices[0].message.content.as_deref(),
             Some("ok from ollama")
+        );
+    }
+
+    #[test]
+    fn normalizes_openai_tool_names_to_64_chars_deterministically() {
+        assert!(super::normalize_openai_tool_name("   ").is_err());
+
+        let sanitized = super::normalize_openai_tool_name("mcp.server/tool:v1").unwrap();
+        assert_eq!(sanitized, "mcp_server_tool_v1");
+
+        let long_mcp = format!(
+            "mcp__very_long_plugin_name__very_long_server_name__{}",
+            "tool_segment_".repeat(4)
+        );
+        assert!(long_mcp.len() > super::MAX_OPENAI_TOOL_NAME_BYTES);
+        let shortened_a = super::normalize_openai_tool_name(&long_mcp).unwrap();
+        let shortened_b = super::normalize_openai_tool_name(&long_mcp).unwrap();
+        assert_eq!(shortened_a, shortened_b);
+        assert_eq!(shortened_a.len(), super::MAX_OPENAI_TOOL_NAME_BYTES);
+        assert!(
+            shortened_a
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+    }
+
+    #[test]
+    fn enforces_stop_sequence_cap_and_strips_legacy_fields() {
+        let profile = base_profile(
+            InferenceProfileKind::AppleAiLocal,
+            Some("gemma-4-e2b-it-4bit"),
+        );
+        let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
+
+        #[allow(deprecated)]
+        let valid_req = CreateChatCompletionRequestArgs::default()
+            .model("ignored")
+            .messages(vec![
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("hi")
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .stop(vec![
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+            ])
+            .build()
+            .unwrap();
+        let payload = client.build_openai_payload(&valid_req).unwrap();
+        assert!(payload.get("functions").is_none());
+        assert!(payload.get("function_call").is_none());
+        assert_eq!(payload["stop"].as_array().unwrap().len(), 4);
+
+        let too_many_stops = CreateChatCompletionRequestArgs::default()
+            .model("ignored")
+            .messages(vec![
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("hi")
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .stop(vec![
+                "1".to_owned(),
+                "2".to_owned(),
+                "3".to_owned(),
+                "4".to_owned(),
+                "5".to_owned(),
+            ])
+            .build()
+            .unwrap();
+        let err = client.build_openai_payload(&too_many_stops).unwrap_err();
+        assert!(err.to_string().contains("at most 4"));
+    }
+
+    #[test]
+    fn apple_foundation_model_rejects_images_and_non_user_final_turn_and_strips_tools() {
+        let profile = base_profile(
+            InferenceProfileKind::AppleAiLocal,
+            Some(super::APPLE_FOUNDATION_MODEL_ID),
+        );
+        let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
+
+        // Strips tools on plain-text user turn.
+        let mut tool_req = sample_request_with_tool();
+        tool_req.messages = vec![
+            ChatCompletionRequestSystemMessageArgs::default()
+                .content("sys")
+                .build()
+                .unwrap()
+                .into(),
+            ChatCompletionRequestUserMessageArgs::default()
+                .content("hello")
+                .build()
+                .unwrap()
+                .into(),
+        ];
+        let payload = client.build_openai_payload(&tool_req).unwrap();
+        assert!(payload.get("tools").is_none());
+        assert!(payload.get("tool_choice").is_none());
+
+        // Rejects non-user final non-system turn.
+        let non_user_req: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": super::APPLE_FOUNDATION_MODEL_ID,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"}
+            ]
+        }))
+        .unwrap();
+        let err = client.build_openai_payload(&non_user_req).unwrap_err();
+        assert!(err.to_string().contains("'user' turn"));
+
+        // Rejects image inputs.
+        let image_req: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": super::APPLE_FOUNDATION_MODEL_ID,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let err = client.build_openai_payload(&image_req).unwrap_err();
+        assert!(err.to_string().contains("image"));
+    }
+
+    #[tokio::test]
+    async fn otel_connect_refused_classifies_as_endpoint_unreachable_and_logs_cached_tokens() {
+        // First verify cached_tokens OTel attribute recording and tool-name alias restoration.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long_tool_name = format!(
+            "mcp__plugin_alpha__server_beta__{}",
+            "very_long_tool_name_".repeat(3)
+        );
+        let expected_short = super::normalize_openai_tool_name(&long_tool_name).unwrap();
+        let expected_short_server = expected_short.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_head, body) = read_http_request(&mut stream).await;
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                parsed["tools"][0]["function"]["name"],
+                expected_short_server
+            );
+
+            let reply = json!({
+                "id": "chatcmpl-cached",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gemma-4-e2b-it-4bit",
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 12,
+                    "total_tokens": 132,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 96
+                    }
+                },
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": expected_short_server,
+                                "arguments": "{\"path\":\"README.md\"}"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("inference_otel_test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let profile = InferenceProfile {
+            kind: InferenceProfileKind::AppleAiLocal,
+            base_url: format!("http://{addr}/v1"),
+            api_style: InferenceApiStyle::OpenAi,
+            model: Some("gemma-4-e2b-it-4bit".to_owned()),
+            auth_env: None,
+            request_timeout_secs: 5,
+            supports_tools: true,
+            retry_after_header: false,
+            daily_quota_guard: None,
+        };
+        let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
+        let req = CreateChatCompletionRequestArgs::default()
+            .model("ignored")
+            .messages(vec![
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("run tool")
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .tools(vec![ChatCompletionTools::Function(ChatCompletionTool {
+                function: FunctionObject {
+                    name: long_tool_name.clone(),
+                    description: Some("long mcp tool".to_owned()),
+                    parameters: Some(json!({"type": "object"})),
+                    strict: None,
+                },
+            })])
+            .build()
+            .unwrap();
+
+        let response = {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            client.complete(req).await.unwrap()
+        };
+        server.await.unwrap();
+
+        let calls = response.choices[0].message.tool_calls.as_ref().unwrap();
+        match &calls[0] {
+            ChatCompletionMessageToolCalls::Function(call) => {
+                assert_eq!(call.function.name, long_tool_name);
+            }
+            other => panic!("unexpected tool call variant: {other:?}"),
+        }
+
+        // Now verify Connect / Connection refused classifies as EndpointUnreachableError.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let unreachable_profile = InferenceProfile {
+            kind: InferenceProfileKind::AppleAiLocal,
+            base_url: format!("http://{closed_addr}/v1"),
+            api_style: InferenceApiStyle::OpenAi,
+            model: Some("gemma-4-e2b-it-4bit".to_owned()),
+            auth_env: None,
+            request_timeout_secs: 5,
+            supports_tools: true,
+            retry_after_header: false,
+            daily_quota_guard: None,
+        };
+        let unreachable_client =
+            ProfiledInferenceClient::from_profile("iOS_ai_local", unreachable_profile).unwrap();
+        let err = {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            unreachable_client
+                .complete(sample_request_with_tool())
+                .await
+                .unwrap_err()
+        };
+        assert!(super::is_endpoint_unreachable(&err));
+
+        let _ = provider.force_flush();
+        let spans = exporter.get_finished_spans().unwrap();
+        let has_cached = spans.iter().any(|s| {
+            s.name == "inference.request"
+                && s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "inference.cached_tokens")
+        });
+        assert!(
+            has_cached,
+            "expected inference.cached_tokens attribute on span"
+        );
+        let has_unreachable = spans.iter().any(|s| {
+            s.name == "inference.request"
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "error.kind"
+                        && kv.value.as_str().as_ref() == "endpoint_unreachable"
+                })
+        });
+        assert!(
+            has_unreachable,
+            "expected error.kind = endpoint_unreachable attribute on span"
         );
     }
 }
