@@ -884,8 +884,24 @@ impl ProfiledInferenceClient {
         if is_apple_foundation_model {
             obj.remove("tools");
             obj.remove("tool_choice");
+            obj.remove("parallel_tool_calls");
             if let Some(Value::Array(messages)) = obj.get_mut("messages") {
                 for message in messages.iter_mut() {
+                    let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+                    ensure!(
+                        matches!(role, "system" | "user" | "assistant"),
+                        "Model '{APPLE_FOUNDATION_MODEL_ID}' only accepts plain-text system, user, and assistant messages (got role '{role}')"
+                    );
+                    let has_tool_calls = message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty());
+                    let has_function_call =
+                        message.get("function_call").is_some_and(|fc| !fc.is_null());
+                    ensure!(
+                        !has_tool_calls && !has_function_call,
+                        "Model '{APPLE_FOUNDATION_MODEL_ID}' rejects tool-call history"
+                    );
                     if let Some(content) = message.get_mut("content")
                         && let Some(parts) = content.as_array()
                     {
@@ -910,13 +926,16 @@ impl ProfiledInferenceClient {
                     .iter()
                     .rev()
                     .filter_map(|msg| msg.get("role").and_then(Value::as_str))
-                    .find(|role| !matches!(*role, "system" | "developer"));
+                    .find(|role| *role != "system");
                 ensure!(
                     final_non_system_role == Some("user"),
                     "Model '{APPLE_FOUNDATION_MODEL_ID}' requires the final non-system message to be a 'user' turn"
                 );
             } else {
                 bail!("Model '{APPLE_FOUNDATION_MODEL_ID}' requires at least one 'user' message");
+            }
+            if self.profile.kind == InferenceProfileKind::AppleAiLocal {
+                retain_documented_ai_local_chat_fields(obj);
             }
             return Ok((value, HashMap::new()));
         }
@@ -926,6 +945,7 @@ impl ProfiledInferenceClient {
             let tool_names = extract_tool_names(obj.get("tools"));
             obj.remove("tools");
             obj.remove("tool_choice");
+            obj.remove("parallel_tool_calls");
             if !tool_names.is_empty()
                 && let Some(Value::Array(messages)) = obj.get_mut("messages")
             {
@@ -960,6 +980,18 @@ impl ProfiledInferenceClient {
                 let normalized = normalize_openai_tool_name(&original)?;
                 *choice_name = Value::String(normalized);
             }
+            if obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            {
+                obj.remove("tools");
+                obj.remove("tool_choice");
+                obj.remove("parallel_tool_calls");
+            }
+        }
+        if self.profile.kind == InferenceProfileKind::AppleAiLocal {
+            retain_documented_ai_local_chat_fields(obj);
         }
         Ok((value, tool_aliases))
     }
@@ -994,6 +1026,11 @@ impl ProfiledInferenceClient {
                 .and_then(|usage| usage.get("prompt_tokens_details"))
                 .and_then(|details| details.get("cached_tokens"))
                 .and_then(Value::as_u64)
+                .or_else(|| {
+                    raw.get("timings")
+                        .and_then(|timings| timings.get("cache_n"))
+                        .and_then(Value::as_u64)
+                })
         {
             tracing::Span::current().record("inference.cached_tokens", cached_tokens as i64);
         }
@@ -1066,6 +1103,25 @@ impl ProfiledInferenceClient {
         });
         serde_json::from_value(normalized).context("Failed to normalize Ollama chat response")
     }
+}
+
+fn retain_documented_ai_local_chat_fields(obj: &mut serde_json::Map<String, Value>) {
+    const ALLOWED_KEYS: &[&str] = &[
+        "model",
+        "messages",
+        "temperature",
+        "max_tokens",
+        "max_completion_tokens",
+        "stop",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "reasoning_effort",
+        "top_p",
+        "n",
+        "stream",
+    ];
+    obj.retain(|key, _| ALLOWED_KEYS.contains(&key.as_str()));
 }
 
 fn extract_tool_names(tools: Option<&Value>) -> Vec<String> {
@@ -1158,24 +1214,51 @@ impl ChatCompletionClient for ProfiledInferenceClient {
             }
             if !status.is_success() {
                 let preview: String = body.chars().take(240).collect();
+                let parsed_error = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned());
+                let err_type = parsed_error
+                    .as_ref()
+                    .and_then(|e| e.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("http_status_error")
+                    .to_owned();
+                let err_param = parsed_error
+                    .as_ref()
+                    .and_then(|e| e.get("param"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let err_message = parsed_error
+                    .as_ref()
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(preview.as_str())
+                    .to_owned();
                 let current_span = tracing::Span::current();
                 current_span.record("otel.status_code", "ERROR");
-                current_span.record("error.type", "http_status_error");
-                current_span.record("error.message", preview.as_str());
+                current_span.record("error.type", err_type.as_str());
+                current_span.record("error.message", err_message.as_str());
                 error!(
                     inference.profile = %self.profile_name,
                     inference.kind = self.profile.kind.as_str(),
                     inference.model = %model,
                     inference.status = status.as_u16(),
-                    error.type = "http_status_error",
+                    error.type = %err_type,
+                    error.param = err_param.as_deref().unwrap_or(""),
+                    error.message = %err_message,
                     response.preview = %preview,
                     "Inference endpoint returned non-success HTTP status"
                 );
                 bail!(
-                    "Inference profile '{}' returned HTTP {}: {}",
+                    "Inference profile '{}' returned HTTP {} ({}{}): {}",
                     self.profile_name,
                     status.as_u16(),
-                    preview
+                    err_type,
+                    err_param
+                        .as_deref()
+                        .map(|p| format!(", param={p}"))
+                        .unwrap_or_default(),
+                    err_message
                 );
             }
             if used_ollama {
@@ -1343,7 +1426,7 @@ mod tests {
         assert_eq!(profile.kind, InferenceProfileKind::AppleAiLocal);
         assert_eq!(profile.api_style, InferenceApiStyle::OpenAi);
         assert!(profile.supports_tools);
-        assert_eq!(profile.resolved_model(), "gemma-4-e2b-it-4bit");
+        assert_eq!(profile.resolved_model(), "lfm2.5-1.2b-instruct-4bit");
     }
 
     #[test]
@@ -1805,6 +1888,120 @@ mod tests {
         .unwrap();
         let err = client.build_openai_payload(&image_req).unwrap_err();
         assert!(err.to_string().contains("image"));
+
+        // Rejects tool-call history (role: "tool" and assistant tool_calls).
+        let tool_history_req: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": super::APPLE_FOUNDATION_MODEL_ID,
+            "messages": [
+                {"role": "user", "content": "add 1 and 2"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "add", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "3"},
+                {"role": "user", "content": "thanks"}
+            ]
+        }))
+        .unwrap();
+        let err = client.build_openai_payload(&tool_history_req).unwrap_err();
+        assert!(
+            err.to_string().contains("tool-call history")
+                || err
+                    .to_string()
+                    .contains("plain-text system, user, and assistant")
+        );
+    }
+
+    #[tokio::test]
+    async fn otel_ai_local_whitelists_chat_fields_and_parses_openai_error_envelope() {
+        let profile = base_profile(
+            InferenceProfileKind::AppleAiLocal,
+            Some("lfm2.5-1.2b-instruct-4bit"),
+        );
+        let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
+
+        let req_with_extra: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "ignored",
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 16,
+            "seed": 42,
+            "user": "tester"
+        }))
+        .unwrap();
+        let payload = client.build_openai_payload(&req_with_extra).unwrap();
+        assert!(payload.get("seed").is_none());
+        assert!(payload.get("user").is_none());
+        assert_eq!(payload["max_tokens"], 16);
+
+        // Verify HTTP 400 OpenAI error envelope is parsed and recorded on OTel span.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_head, _body) = read_http_request(&mut stream).await;
+            let reply = json!({
+                "error": {
+                    "message": "Unknown custom model 'custom/missing'.",
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "invalid_request_error"
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("inference_error_envelope_otel_test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let err_profile = InferenceProfile {
+            kind: InferenceProfileKind::AppleAiLocal,
+            base_url: format!("http://{addr}/v1"),
+            api_style: InferenceApiStyle::OpenAi,
+            model: Some("custom/missing".to_owned()),
+            auth_env: None,
+            request_timeout_secs: 5,
+            supports_tools: true,
+            retry_after_header: false,
+            daily_quota_guard: None,
+        };
+        let err_client =
+            ProfiledInferenceClient::from_profile("iOS_ai_local", err_profile).unwrap();
+        let err = {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            err_client.complete(req_with_extra).await.unwrap_err()
+        };
+        server.await.unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.contains("invalid_request_error"));
+        assert!(msg.contains("param=model"));
+        assert!(msg.contains("Unknown custom model"));
+
+        let _ = provider.force_flush();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert!(spans.iter().any(|s| {
+            s.name == "inference.request"
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "error.type"
+                        && kv.value.as_str().as_ref() == "invalid_request_error"
+                })
+        }));
     }
 
     #[tokio::test]

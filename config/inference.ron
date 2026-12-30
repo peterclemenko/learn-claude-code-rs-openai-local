@@ -42,7 +42,7 @@ InferenceConfig(
             base_url: "http://10.15.186.101:11434/v1",
             api_style: OpenAi,
             // ai.local (id6741479958) requires the exact installed model ID.
-            model: Some("gemma-4-e2b-it-4bit"),
+            model: Some("lfm2.5-1.2b-instruct-4bit"),
             auth_env: Some("APPLE_AI_LOCAL_TOKEN"),
             request_timeout_secs: 120,
             supports_tools: true,
