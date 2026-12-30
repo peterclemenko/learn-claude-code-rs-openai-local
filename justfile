@@ -14,6 +14,10 @@ build:
 run:
     nix develop --command bash -c 'cargo build --workspace && exec env SSL_CERT_FILE="$SSL_CERT_FILE" SYSTEM_CERT_FILE="$SYSTEM_CERT_FILE" SSL_CERT_DIR="$SSL_CERT_DIR" APPLE_AI_LOCAL_TOKEN="${APPLE_AI_LOCAL_TOKEN:-local-ai}" ./target/debug/learn-claude-code-rs-openai-local'
 
+# Probe the active inference profile (/v1/models + minimal POST /v1/chat/completions)
+probe-inference:
+    nix develop --command bash -c 'cargo build --workspace && exec env SSL_CERT_FILE="$SSL_CERT_FILE" SYSTEM_CERT_FILE="$SYSTEM_CERT_FILE" SSL_CERT_DIR="$SSL_CERT_DIR" APPLE_AI_LOCAL_TOKEN="${APPLE_AI_LOCAL_TOKEN:-local-ai}" ./target/debug/learn-claude-code-rs-openai-local --probe-inference'
+
 # Run the full workspace test suite
 test:
     RUST_TEST_THREADS=1 nix develop --command cargo test --workspace -- --nocapture

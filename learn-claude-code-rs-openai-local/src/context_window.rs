@@ -9,6 +9,31 @@ pub trait ContextWindowProvider: Send + Sync {
     async fn context_window_tokens(&self, model: &str) -> Result<Option<u64>>;
 }
 
+/// Static context-window provider backed by `InferenceProfile.context_window_tokens`.
+pub struct ConfiguredContextWindowProvider {
+    context_window_tokens: u64,
+}
+
+impl ConfiguredContextWindowProvider {
+    /// Creates a provider returning a fixed configured `context_window_tokens` limit.
+    pub fn new(context_window_tokens: u64) -> Self {
+        Self {
+            context_window_tokens,
+        }
+    }
+}
+
+#[async_trait]
+impl ContextWindowProvider for ConfiguredContextWindowProvider {
+    fn provider_name(&self) -> &'static str {
+        "inference_profile"
+    }
+
+    async fn context_window_tokens(&self, _model: &str) -> Result<Option<u64>> {
+        Ok(Some(self.context_window_tokens))
+    }
+}
+
 pub struct OllamaContextWindowProvider {
     base_url: String,
     client: reqwest::Client,

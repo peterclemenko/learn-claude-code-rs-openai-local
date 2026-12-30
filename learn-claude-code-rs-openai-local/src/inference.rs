@@ -15,14 +15,15 @@ use std::{
     fmt, fs,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls, ChatCompletionRequestMessage,
     ChatCompletionRequestUserMessageArgs, ChatCompletionResponseMessage,
-    CreateChatCompletionRequest, CreateChatCompletionResponse, FunctionCall,
+    CreateChatCompletionRequest, CreateChatCompletionRequestArgs, CreateChatCompletionResponse,
+    FunctionCall,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -50,6 +51,9 @@ pub const MAX_OPENAI_TOOL_NAME_BYTES: usize = 64;
 
 /// Maximum permitted number of `stop` sequences in OpenAI `/v1/*` chat completion requests.
 pub const MAX_OPENAI_STOP_SEQUENCES: usize = 4;
+
+/// Default reply headroom tokens reserved when clamping requests to `context_window_tokens`.
+pub const DEFAULT_REPLY_HEADROOM_TOKENS: usize = 1024;
 
 /// Default cooldown when an HTTP `429` omits a parseable `Retry-After` header.
 pub const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
@@ -136,6 +140,9 @@ pub struct InferenceProfile {
     /// Optional soft daily request quota guard emitting warnings via tracing.
     #[serde(default)]
     pub daily_quota_guard: Option<u32>,
+    /// Optional shared prompt+reply context window limit in tokens (e.g. `Some(8192)`).
+    #[serde(default)]
+    pub context_window_tokens: Option<usize>,
 }
 
 impl InferenceProfile {
@@ -168,6 +175,12 @@ impl InferenceProfile {
             ensure!(
                 limit > 0,
                 "Inference profile '{profile_name}' daily_quota_guard must be greater than zero"
+            );
+        }
+        if let Some(window) = self.context_window_tokens {
+            ensure!(
+                window > 0,
+                "Inference profile '{profile_name}' context_window_tokens must be greater than zero"
             );
         }
 
@@ -310,6 +323,7 @@ impl InferenceConfig {
                 supports_tools: true,
                 retry_after_header: false,
                 daily_quota_guard: None,
+                context_window_tokens: None,
             },
         );
         Self {
@@ -646,9 +660,15 @@ impl ProfiledInferenceClient {
             inference.has_auth = has_auth,
             "Initialized inference profile client"
         );
-        let http = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(profile.request_timeout_secs))
-            .default_headers(headers)
+            .default_headers(headers);
+        if let Ok(parsed) = reqwest::Url::parse(profile.base_url.trim())
+            && is_local_or_lan_host(parsed.host_str())
+        {
+            client_builder = client_builder.no_proxy();
+        }
+        let http = client_builder
             .build()
             .context("Failed to build pure-Rust reqwest inference client")?;
         let quota_guard = profile
@@ -676,9 +696,109 @@ impl ProfiledInferenceClient {
         let base = self.profile.base_url.trim_end_matches('/');
         if base.ends_with("/chat/completions") {
             base.to_owned()
-        } else {
+        } else if base.ends_with("/v1") || base.ends_with("/api/v1") {
             format!("{base}/chat/completions")
+        } else {
+            format!("{base}/v1/chat/completions")
         }
+    }
+
+    fn models_endpoint(&self) -> String {
+        let base = self.profile.base_url.trim_end_matches('/');
+        let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+        if base.ends_with("/v1") || base.ends_with("/api/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        }
+    }
+
+    /// Runs an OTel-instrumented pre-flight probe (`GET /v1/models` + minimal `POST /v1/chat/completions`).
+    pub async fn probe_inference(&self) -> Result<String> {
+        let models_url = self.models_endpoint();
+        let auth_present = self.profile.auth_env.is_some();
+        let probe_span = info_span!(
+            "inference.probe",
+            otel.kind = "client",
+            inference.profile = %self.profile_name,
+            inference.url = %models_url,
+            inference.model = %self.profile.resolved_model(),
+            inference.auth_present = auth_present,
+            inference.status = tracing::field::Empty,
+            inference.error_kind = tracing::field::Empty,
+            inference.duration_ms = tracing::field::Empty,
+        );
+        let models_body = async {
+            let started = Instant::now();
+            let headers = self.inject_trace_headers(HeaderMap::new());
+            let resp = self
+                .http
+                .get(&models_url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|err| {
+                    let full_err = format!("{:#}", anyhow::Error::new(err));
+                    let span = tracing::Span::current();
+                    span.record("inference.error_kind", "endpoint_unreachable");
+                    span.record(
+                        "inference.duration_ms",
+                        started.elapsed().as_millis() as i64,
+                    );
+                    anyhow::anyhow!(
+                        "Inference models probe failed for profile '{}' ({}): {full_err}",
+                        self.profile_name,
+                        models_url
+                    )
+                })?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let span = tracing::Span::current();
+            span.record("inference.status", i64::from(status.as_u16()));
+            span.record(
+                "inference.duration_ms",
+                started.elapsed().as_millis() as i64,
+            );
+            if !status.is_success() {
+                span.record("inference.error_kind", "http_status_error");
+                bail!(
+                    "Inference models probe '{}' returned HTTP {}: {}",
+                    models_url,
+                    status.as_u16(),
+                    body.chars().take(200).collect::<String>()
+                );
+            }
+            Ok::<String, anyhow::Error>(body)
+        }
+        .instrument(probe_span)
+        .await?;
+
+        let probe_req = CreateChatCompletionRequestArgs::default()
+            .model(self.profile.resolved_model())
+            .messages(vec![
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("ping")
+                    .build()?
+                    .into(),
+            ])
+            .max_tokens(16u32)
+            .build()?;
+        let response = self.complete(probe_req).await?;
+        let reply_preview = response
+            .choices
+            .first()
+            .and_then(|c| c.message.content.as_deref())
+            .unwrap_or("<tool_call_or_empty>")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        Ok(format!(
+            "profile={} endpoint={} models_bytes={} reply={}",
+            self.profile_name,
+            self.openai_endpoint(),
+            models_body.len(),
+            reply_preview
+        ))
     }
 
     fn ollama_endpoint(&self) -> String {
@@ -713,9 +833,11 @@ impl ProfiledInferenceClient {
         body: &Value,
         quota_remaining: Option<u32>,
     ) -> Result<(StatusCode, HeaderMap, String)> {
+        let started = Instant::now();
         let headers = self.inject_trace_headers(HeaderMap::new());
         let span = tracing::Span::current();
         span.record("url.full", endpoint);
+        span.record("inference.url", endpoint);
         if let Ok(parsed_url) = reqwest::Url::parse(endpoint)
             && let Some(host) = parsed_url.host_str()
         {
@@ -751,6 +873,10 @@ impl ProfiledInferenceClient {
                 let is_timeout = err.is_timeout();
                 let full_err = format!("{:#}", anyhow::Error::new(err));
                 let err_chain = full_err.to_ascii_lowercase();
+                span.record(
+                    "inference.duration_ms",
+                    started.elapsed().as_millis() as i64,
+                );
                 if is_connect
                     || err_chain.contains("connection refused")
                     || err_chain.contains("failed to lookup address")
@@ -758,6 +884,7 @@ impl ProfiledInferenceClient {
                 {
                     span.record("otel.status_code", "ERROR");
                     span.record("error.kind", "endpoint_unreachable");
+                    span.record("inference.error_kind", "endpoint_unreachable");
                     span.record("error.type", "endpoint_unreachable");
                     span.record("error.message", full_err.as_str());
                     error!(
@@ -778,22 +905,29 @@ impl ProfiledInferenceClient {
                         ),
                     }));
                 }
+                let kind_label = if is_timeout {
+                    "request_timeout"
+                } else {
+                    "http_transport_error"
+                };
                 span.record("otel.status_code", "ERROR");
-                span.record("error.kind", "http_transport_error");
-                span.record("error.type", "http_transport_error");
+                span.record("error.kind", kind_label);
+                span.record("inference.error_kind", kind_label);
+                span.record("error.type", kind_label);
                 span.record("error.message", full_err.as_str());
                 warn!(
                     inference.profile = %self.profile_name,
                     inference.endpoint = %endpoint,
                     error.is_timeout = is_timeout,
-                    error.type = "http_transport_error",
+                    error.type = kind_label,
                     error.message = %full_err,
                     "Inference HTTP transport request failed"
                 );
                 bail!(
-                    "Inference HTTP request failed for profile '{}' ({}): {full_err}",
+                    "Inference HTTP request failed for profile '{}' ({}, {}): {full_err}",
                     self.profile_name,
-                    endpoint
+                    endpoint,
+                    kind_label
                 );
             }
         };
@@ -805,6 +939,10 @@ impl ProfiledInferenceClient {
             .context("Failed to read inference HTTP response body")?;
         let span = tracing::Span::current();
         span.record("inference.status", i64::from(status.as_u16()));
+        span.record(
+            "inference.duration_ms",
+            started.elapsed().as_millis() as i64,
+        );
         if let Some(remaining) = quota_remaining {
             span.record("inference.quota_remaining", i64::from(remaining));
         }
@@ -993,6 +1131,9 @@ impl ProfiledInferenceClient {
         if self.profile.kind == InferenceProfileKind::AppleAiLocal {
             retain_documented_ai_local_chat_fields(obj);
         }
+        if let Some(window_tokens) = self.profile.context_window_tokens {
+            clamp_request_to_context_window(obj, window_tokens);
+        }
         Ok((value, tool_aliases))
     }
 
@@ -1105,6 +1246,109 @@ impl ProfiledInferenceClient {
     }
 }
 
+fn estimate_json_tokens(value: &Value) -> usize {
+    let serialized_len = serde_json::to_string(value).map_or(0, |s| s.len());
+    serialized_len.div_ceil(4).saturating_add(4)
+}
+
+fn clamp_request_to_context_window(obj: &mut serde_json::Map<String, Value>, window_tokens: usize) {
+    let requested_max = obj
+        .get("max_completion_tokens")
+        .or_else(|| obj.get("max_tokens"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let reserved_reply = requested_max
+        .unwrap_or(DEFAULT_REPLY_HEADROOM_TOKENS)
+        .min((window_tokens / 2).max(1))
+        .max(1);
+    let tools_tokens = obj.get("tools").map_or(0, estimate_json_tokens);
+
+    if let Some(Value::Array(messages)) = obj.get_mut("messages") {
+        let mut prompt_tokens =
+            tools_tokens + messages.iter().map(estimate_json_tokens).sum::<usize>();
+        if prompt_tokens + reserved_reply > window_tokens && messages.len() > 2 {
+            let leading_system_count = messages
+                .iter()
+                .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                .count();
+            let tail_keep = if messages.len() > leading_system_count {
+                1
+            } else {
+                0
+            };
+            let middle_end = messages.len().saturating_sub(tail_keep);
+            if middle_end > leading_system_count + 1 {
+                let compacted_count = middle_end - leading_system_count;
+                let mut compacted_preview = String::new();
+                for msg in &messages[leading_system_count..middle_end] {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
+                    let content = msg
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                        .replace('\n', " ");
+                    if compacted_preview.len() < 400 {
+                        compacted_preview.push_str(&format!("{role}:{content}; "));
+                    }
+                }
+                let summary_text = format!(
+                    "compacted_context[1]{{dropped_turns,summary}}:\n  {compacted_count},\"{}\"",
+                    compacted_preview.trim().replace('"', "'")
+                );
+                let mut compacted = Vec::with_capacity(leading_system_count + 1 + tail_keep);
+                compacted.extend_from_slice(&messages[..leading_system_count]);
+                compacted.push(json!({
+                    "role": "user",
+                    "content": summary_text,
+                }));
+                compacted.extend_from_slice(&messages[middle_end..]);
+                *messages = compacted;
+            }
+            prompt_tokens = tools_tokens + messages.iter().map(estimate_json_tokens).sum::<usize>();
+            while prompt_tokens + reserved_reply > window_tokens
+                && messages.len() > leading_system_count + tail_keep
+            {
+                messages.remove(leading_system_count);
+                prompt_tokens =
+                    tools_tokens + messages.iter().map(estimate_json_tokens).sum::<usize>();
+            }
+        }
+
+        let remaining_headroom = window_tokens.saturating_sub(prompt_tokens).max(1);
+        for key in ["max_completion_tokens", "max_tokens"] {
+            if let Some(val) = obj.get_mut(key)
+                && let Some(req_max) = val.as_u64()
+                && (req_max as usize) > remaining_headroom
+            {
+                *val = Value::Number(serde_json::Number::from(remaining_headroom as u64));
+            }
+        }
+        warn!(
+            inference.context_window_tokens = window_tokens,
+            inference.estimated_prompt_tokens = prompt_tokens,
+            inference.reserved_reply_tokens = remaining_headroom,
+            "Applied inference context-window clamping"
+        );
+    }
+}
+
+fn is_local_or_lan_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h == "::1" {
+        return true;
+    }
+    if let Ok(ipv4) = h.parse::<std::net::Ipv4Addr>() {
+        return ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local();
+    }
+    false
+}
+
 fn retain_documented_ai_local_chat_fields(obj: &mut serde_json::Map<String, Value>) {
     const ALLOWED_KEYS: &[&str] = &[
         "model",
@@ -1154,17 +1398,25 @@ impl ChatCompletionClient for ProfiledInferenceClient {
             otel.status_code = tracing::field::Empty,
             server.address = tracing::field::Empty,
             url.full = tracing::field::Empty,
+            inference.url = tracing::field::Empty,
             inference.profile = %self.profile_name,
             inference.kind = self.profile.kind.as_str(),
             inference.model = %model,
+            inference.auth_present = self.profile.auth_env.is_some(),
             inference.status = tracing::field::Empty,
             inference.retry_after_ms = tracing::field::Empty,
             inference.quota_remaining = tracing::field::Empty,
             inference.cached_tokens = tracing::field::Empty,
+            inference.context_window_tokens = tracing::field::Empty,
+            inference.error_kind = tracing::field::Empty,
+            inference.duration_ms = tracing::field::Empty,
             error.kind = tracing::field::Empty,
             error.type = tracing::field::Empty,
             error.message = tracing::field::Empty,
         );
+        if let Some(window_tokens) = self.profile.context_window_tokens {
+            span.record("inference.context_window_tokens", window_tokens as i64);
+        }
         async move {
             let quota_remaining = self.quota_guard.as_ref().map(|g| g.record_request());
             let (status, headers, body, used_ollama, tool_aliases) = match self.profile.api_style {
@@ -1205,6 +1457,7 @@ impl ChatCompletionClient for ProfiledInferenceClient {
             };
 
             if status == StatusCode::TOO_MANY_REQUESTS {
+                tracing::Span::current().record("inference.error_kind", "rate_limited");
                 warn!(
                     inference.profile = %self.profile_name,
                     inference.status = status.as_u16(),
@@ -1236,6 +1489,7 @@ impl ChatCompletionClient for ProfiledInferenceClient {
                     .to_owned();
                 let current_span = tracing::Span::current();
                 current_span.record("otel.status_code", "ERROR");
+                current_span.record("inference.error_kind", "http_status_error");
                 current_span.record("error.type", err_type.as_str());
                 current_span.record("error.message", err_message.as_str());
                 error!(
@@ -1325,6 +1579,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         }
     }
 
@@ -1412,9 +1667,13 @@ mod tests {
         let (name, profile) = apple_server.active().unwrap();
         assert_eq!(name, "iOS_local_llm_server");
         assert_eq!(profile.kind, InferenceProfileKind::AppleLocalLlmServer);
+        assert_eq!(profile.base_url, "http://10.15.186.101:8080/v1");
+        assert_eq!(profile.api_style, InferenceApiStyle::OpenAiOrOllama);
         assert_eq!(profile.resolved_model(), "permissive");
         assert!(!profile.supports_tools);
         assert!(profile.retry_after_header);
+        assert_eq!(profile.context_window_tokens, Some(8192));
+        assert!(profile.auth_env.is_none());
 
         let ai_local_raw = raw.replace(
             &format!("active_profile: \"{active_key}\""),
@@ -1563,6 +1822,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: Some(10),
+            context_window_tokens: None,
         };
         let client = ProfiledInferenceClient::from_profile_with_token(
             "apple_local_llm_server",
@@ -1678,6 +1938,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: Some(50),
+            context_window_tokens: None,
         };
         let client =
             ProfiledInferenceClient::from_profile("apple_local_llm_server", profile).unwrap();
@@ -1746,6 +2007,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let client =
             ProfiledInferenceClient::from_profile("apple_local_llm_server", profile).unwrap();
@@ -1979,6 +2241,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let err_client =
             ProfiledInferenceClient::from_profile("iOS_ai_local", err_profile).unwrap();
@@ -2082,6 +2345,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
         let req = CreateChatCompletionRequestArgs::default()
@@ -2133,6 +2397,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let unreachable_client =
             ProfiledInferenceClient::from_profile("iOS_ai_local", unreachable_profile).unwrap();
@@ -2168,5 +2433,269 @@ mod tests {
             has_unreachable,
             "expected error.kind = endpoint_unreachable attribute on span"
         );
+    }
+
+    #[test]
+    fn validates_context_window_tokens_and_constructs_v1_chat_completions_url() {
+        let mut invalid = base_profile(InferenceProfileKind::AppleLocalLlmServer, None);
+        invalid.context_window_tokens = Some(0);
+        assert!(invalid.validate("iOS_local_llm_server").is_err());
+
+        let mut valid = base_profile(InferenceProfileKind::AppleLocalLlmServer, Some("base"));
+        valid.base_url = "http://10.15.186.101:8080/v1/".to_owned();
+        valid.context_window_tokens = Some(8192);
+        assert!(valid.validate("iOS_local_llm_server").is_ok());
+
+        let client = ProfiledInferenceClient::from_profile("iOS_local_llm_server", valid).unwrap();
+        assert_eq!(
+            client.openai_endpoint(),
+            "http://10.15.186.101:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            client.ollama_endpoint(),
+            "http://10.15.186.101:8080/api/chat"
+        );
+    }
+
+    #[test]
+    fn clamps_max_tokens_and_compacts_turns_within_context_window_tokens() {
+        let mut profile = base_profile(
+            InferenceProfileKind::AppleLocalLlmServer,
+            Some("permissive"),
+        );
+        profile.context_window_tokens = Some(512);
+        let client =
+            ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+
+        let big_middle = "x".repeat(1600);
+        let req: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "permissive",
+            "max_tokens": 2000,
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": big_middle},
+                {"role": "assistant", "content": big_middle},
+                {"role": "user", "content": "final question"}
+            ]
+        }))
+        .unwrap();
+
+        let payload = client.build_openai_payload(&req).unwrap();
+        let clamped_max = payload["max_tokens"].as_u64().unwrap() as usize;
+        assert!(clamped_max < 512);
+        let msgs = payload["messages"].as_array().unwrap();
+        assert!(msgs.len() <= 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs.last().unwrap()["content"], "final question");
+        if msgs.len() == 3 {
+            assert!(
+                msgs[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("compacted_context")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn otel_local_llm_server_records_context_window_tokens_and_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_request(&mut stream).await;
+            assert!(head.starts_with("POST /v1/chat/completions "));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["model"], "permissive");
+            assert!(parsed["tools"].is_array());
+            let reply = json!({
+                "id": "chatcmpl-local-llm",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "permissive",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "hello from local llm server"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("local_llm_server_otel_test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let profile = InferenceProfile {
+            kind: InferenceProfileKind::AppleLocalLlmServer,
+            base_url: format!("http://{addr}/v1"),
+            api_style: InferenceApiStyle::OpenAiOrOllama,
+            model: Some("permissive".to_owned()),
+            auth_env: None,
+            request_timeout_secs: 5,
+            supports_tools: true,
+            retry_after_header: true,
+            daily_quota_guard: Some(500),
+            context_window_tokens: Some(8192),
+        };
+        let client =
+            ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+
+        let response = {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            client.complete(sample_request_with_tool()).await.unwrap()
+        };
+        server.await.unwrap();
+        assert_eq!(
+            response.choices[0].message.content.as_deref(),
+            Some("hello from local llm server")
+        );
+
+        let _ = provider.force_flush();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert!(spans.iter().any(|s| {
+            s.name == "inference.request"
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "inference.context_window_tokens"
+                        && kv.value.as_str().as_ref() == "8192"
+                })
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "inference.status" && kv.value.as_str().as_ref() == "200"
+                })
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "url.full"
+                        && kv.value.as_str().as_ref().ends_with("/v1/chat/completions")
+                })
+        }));
+    }
+
+    #[tokio::test]
+    async fn otel_url_joining_and_auth_env_none_omits_authorization_header() {
+        for (base_url, expected_chat, expected_models) in [
+            (
+                "http://10.15.186.101:8080",
+                "http://10.15.186.101:8080/v1/chat/completions",
+                "http://10.15.186.101:8080/v1/models",
+            ),
+            (
+                "http://10.15.186.101:8080/v1/",
+                "http://10.15.186.101:8080/v1/chat/completions",
+                "http://10.15.186.101:8080/v1/models",
+            ),
+            (
+                "http://10.15.186.101:8080/v1/chat/completions",
+                "http://10.15.186.101:8080/v1/chat/completions",
+                "http://10.15.186.101:8080/v1/models",
+            ),
+        ] {
+            let mut profile = base_profile(InferenceProfileKind::AppleLocalLlmServer, Some("base"));
+            profile.base_url = base_url.to_owned();
+            let client =
+                ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+            assert_eq!(client.openai_endpoint(), expected_chat);
+            assert_eq!(client.models_endpoint(), expected_models);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1) GET /v1/models
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (h1, _) = read_http_request(&mut s1).await;
+            assert!(h1.starts_with("GET /v1/models "));
+            assert!(
+                !h1.to_ascii_lowercase().contains("authorization:"),
+                "auth_env: None must omit Authorization header, got:\n{h1}"
+            );
+            let models_body = r#"{"object":"list","data":[{"id":"permissive","object":"model"}]}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models_body}",
+                models_body.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+
+            // 2) POST /v1/chat/completions
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (h2, _b2) = read_http_request(&mut s2).await;
+            assert!(h2.starts_with("POST /v1/chat/completions "));
+            assert!(
+                !h2.to_ascii_lowercase().contains("authorization:"),
+                "auth_env: None must omit Authorization header, got:\n{h2}"
+            );
+            let chat_body = json!({
+                "id": "chatcmpl-probe",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "permissive",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "pong"},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_body}",
+                chat_body.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("url_and_auth_otel_test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let profile = InferenceProfile {
+            kind: InferenceProfileKind::AppleLocalLlmServer,
+            base_url: format!("http://{addr}/v1"),
+            api_style: InferenceApiStyle::OpenAi,
+            model: Some("permissive".to_owned()),
+            auth_env: None,
+            request_timeout_secs: 5,
+            supports_tools: true,
+            retry_after_header: true,
+            daily_quota_guard: None,
+            context_window_tokens: Some(8192),
+        };
+        let client =
+            ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+
+        let summary = {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            client.probe_inference().await.unwrap()
+        };
+        server.await.unwrap();
+        assert!(summary.contains("reply=pong"));
+
+        let _ = provider.force_flush();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert!(spans.iter().any(|s| {
+            s.name == "inference.probe"
+                && s.attributes.iter().any(|kv| {
+                    kv.key.as_str() == "inference.auth_present"
+                        && kv.value.as_str().as_ref() == "false"
+                })
+                && s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "inference.duration_ms")
+        }));
     }
 }

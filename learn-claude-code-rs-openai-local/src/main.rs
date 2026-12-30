@@ -50,6 +50,10 @@ struct Args {
     /// Serve the Agent Client Protocol over stdio
     #[arg(long)]
     acp: bool,
+
+    /// Run a pre-flight inference probe (GET /v1/models + minimal POST /v1/chat/completions)
+    #[arg(long)]
+    probe_inference: bool,
 }
 
 async fn run_prompt(agent: &Agent, prompt: &str) -> Result<()> {
@@ -135,6 +139,27 @@ async fn run() -> Result<()> {
         args.acp,
         args.verbose,
     )?;
+    if args.probe_inference {
+        let inference_path = args
+            .inference_config
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("config/inference.ron"));
+        let inference =
+            learn_claude_code_rs_openai_local::inference::InferenceConfig::load(inference_path)?;
+        let (profile_name, profile) = inference.active()?;
+        let client =
+            learn_claude_code_rs_openai_local::inference::ProfiledInferenceClient::from_profile(
+                profile_name,
+                profile.clone(),
+            )?;
+        let probe_result = client.probe_inference().await;
+        if let Err(err) = telemetry.shutdown() {
+            tracing::warn!(error = %err, "Failed to flush OpenTelemetry spans during shutdown");
+        }
+        let summary = probe_result?;
+        println!("{summary}");
+        return Ok(());
+    }
     let todo_state = Arc::new(Mutex::new(TodoState::default()));
     let prompt_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

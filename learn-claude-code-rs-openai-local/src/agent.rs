@@ -169,8 +169,14 @@ impl Agent {
         let memory = build_memory_from_config(&memory_config)?;
         let task_config = TaskSystemConfig::load_or_default("config/tasks.ron")?;
         let tasks = build_task_system_from_config(&task_config)?;
-        let context_window_provider =
-            Arc::new(OllamaContextWindowProvider::new(&config.ollama_base_url));
+        let context_window_provider: Arc<dyn ContextWindowProvider> =
+            if let Some(window_tokens) = profile.context_window_tokens {
+                Arc::new(crate::context_window::ConfiguredContextWindowProvider::new(
+                    window_tokens as u64,
+                ))
+            } else {
+                Arc::new(OllamaContextWindowProvider::new(&config.ollama_base_url))
+            };
         let client: Arc<dyn ChatCompletionClient> = if profile_name == "legacy_agent" {
             Arc::new(OpenAiChatCompletionClient {
                 client: Client::with_config(
