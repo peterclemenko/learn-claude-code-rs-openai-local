@@ -12,6 +12,8 @@ pub mod compactor;
 mod context_window;
 pub mod cron;
 pub mod error_recovery;
+pub mod eval;
+pub mod graph;
 pub mod hooks;
 pub mod inference;
 pub mod mcp;

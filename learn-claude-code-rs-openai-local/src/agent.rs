@@ -19,6 +19,7 @@ use async_openai::{
     },
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tracing::{Instrument, info, instrument, warn};
 
 #[cfg(test)]
@@ -108,6 +109,34 @@ pub(crate) struct AgentRuntime {
     pub(crate) workers: Arc<crate::teams::worker::AutonomousWorkerManager>,
     pub(crate) worktrees: Arc<crate::teams::worktree::WorktreeManager>,
     pub(crate) mcp: Arc<McpToolRouter>,
+    pub(crate) shell_config: crate::tools::ShellConfig,
+    pub(crate) tool_context: Arc<std::sync::RwLock<s20_tool_refactor::ToolContext>>,
+}
+
+/// Structured record of a single tool call and its output during [`Agent::run`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    /// Provider-assigned tool call identifier.
+    pub call_id: String,
+    /// Invoked tool name.
+    pub tool_name: String,
+    /// Raw JSON or TOON arguments passed to the tool.
+    pub arguments: String,
+    /// Bounded tool output returned to the model.
+    pub output: String,
+}
+
+/// Complete outcome of [`Agent::run`] without exposing benchmark/evaluator state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRun {
+    /// Final assistant response text.
+    pub final_answer: String,
+    /// Ordered tool calls and outputs observed during the run.
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Number of turns completed.
+    pub turns_completed: usize,
+    /// Configured model identifier.
+    pub model: String,
 }
 
 pub struct Agent {
@@ -130,6 +159,7 @@ pub struct Agent {
     prompts: Arc<PromptManager>,
     cron: Arc<CronScheduler>,
     teams: Arc<TeamMessageSystem>,
+    tool_context: Arc<std::sync::RwLock<s20_tool_refactor::ToolContext>>,
 }
 
 impl Agent {
@@ -185,7 +215,7 @@ impl Agent {
                 profile.clone(),
             )?)
         };
-        Self::new_with_chat_client_and_compaction(
+        let agent = Self::new_with_chat_client_and_compaction(
             config,
             todo_state,
             context_window_provider,
@@ -195,7 +225,11 @@ impl Agent {
             memory,
             tasks,
             prompts,
-        )
+        )?;
+        if let Ok(mut guard) = agent.tool_context.write() {
+            guard.inference_profile = Some(profile_name.to_owned());
+        }
+        Ok(agent)
     }
 
     #[cfg(test)]
@@ -304,9 +338,10 @@ impl Agent {
             Arc::clone(&hooks),
             Arc::clone(&permissions),
         )?);
+        let worktree_root = std::env::current_dir()?.join(".worktrees");
         let worktrees = Arc::new(crate::teams::worktree::WorktreeManager::new(
             crate::teams::worktree::WorktreeManagerConfig::new(
-                std::env::current_dir()?.join(".worktrees"),
+                &worktree_root,
                 std::env::current_dir()?,
                 false,
             ),
@@ -314,6 +349,10 @@ impl Agent {
             Arc::clone(&hooks),
             Arc::clone(&permissions),
         )?);
+        let shell_config = crate::tools::ShellConfig::load_or_default("config/shell.ron")?;
+        let tool_context = Arc::new(std::sync::RwLock::new(
+            s20_tool_refactor::ToolContext::default().with_worktree_lane_root(worktree_root),
+        ));
         let mcp = Arc::new(McpToolRouter::load("config/mcp.ron", Arc::clone(&hooks))?);
         if cron.is_enabled() {
             let _scheduler_task = cron.start();
@@ -336,6 +375,8 @@ impl Agent {
             workers,
             worktrees,
             mcp,
+            shell_config,
+            tool_context,
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -361,13 +402,21 @@ impl Agent {
             Arc::clone(&runtime.hooks),
             Arc::clone(&runtime.recovery),
             Arc::clone(&runtime.mcp),
-        );
+        )
+        .with_context(Arc::clone(&runtime.tool_context));
         for tool in &allowed_tools {
             match tool.as_str() {
                 "select_system_prompt" => tools.register(
                     crate::tools::SelectSystemPromptTool::new(Arc::clone(&runtime.prompts)),
                 ),
                 "bash" => tools.register(BashTool),
+                "shell_exec" if runtime.shell_config.enabled => {
+                    tools.register(crate::tools::ShellExecTool::new(
+                        runtime.shell_config.clone(),
+                        Arc::clone(&runtime.tool_context),
+                    ))
+                }
+                "shell_exec" => {}
                 "read_file" => tools.register(ReadFileTool),
                 "write_file" => tools.register(WriteFileTool),
                 "edit_file" => tools.register(EditFileTool),
@@ -488,6 +537,7 @@ impl Agent {
             prompts: Arc::clone(&runtime.prompts),
             cron: Arc::clone(&runtime.cron),
             teams: Arc::clone(&runtime.teams),
+            tool_context: runtime.tool_context,
         }
     }
 
@@ -530,8 +580,39 @@ impl Agent {
         self.hooks.session_end().await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_eval_workspace(&self, lane: &str, root: &Path) {
+        self.tools.set_worktree_lane(lane, root);
+    }
+
+    /// Executes a prompt and returns the full [`AgentRun`] (final answer,
+    /// tool call trajectory, and run metadata) without exposing benchmark state.
+    ///
+    /// # Errors
+    /// Returns an error if hook dispatch, model inference, or tool execution fails.
+    #[instrument(name = "agent.run", skip(self, prompt))]
+    pub async fn run(&mut self, prompt: impl Into<String>) -> Result<AgentRun> {
+        let prompt = prompt.into();
+        let (final_answer, messages) = self.run_prompt_with_messages(&prompt).await?;
+        let tool_calls = extract_tool_call_records(&messages);
+        Ok(AgentRun {
+            final_answer,
+            tool_calls,
+            turns_completed: self.turns_completed.load(Ordering::Relaxed),
+            model: self.config.model.clone(),
+        })
+    }
+
     #[instrument(name = "agent.prompt", skip(self, prompt))]
     pub async fn run_prompt(&self, prompt: &str) -> Result<String> {
+        let (answer, _) = self.run_prompt_with_messages(prompt).await?;
+        Ok(answer)
+    }
+
+    async fn run_prompt_with_messages(
+        &self,
+        prompt: &str,
+    ) -> Result<(String, Vec<ChatCompletionRequestMessage>)> {
         self.hooks.session_start().await;
         let submitted = self
             .hooks
@@ -546,6 +627,7 @@ impl Agent {
             })
             .await;
         if submitted.decision == HookDecision::Deny {
+            self.hooks.session_end().await;
             bail!(
                 "Prompt denied by hook: {}",
                 submitted
@@ -573,7 +655,7 @@ impl Agent {
         ];
         let result = self.run_turns(&mut messages).await;
         self.hooks.session_end().await;
-        result
+        result.map(|answer| (answer, messages))
     }
 
     #[instrument(name = "agent.turn_loop", skip(self, messages), fields(agent = %self.config.name, depth = self.depth))]
@@ -903,6 +985,12 @@ impl Agent {
         match response.usage.as_ref() {
             Some(usage) => {
                 let metrics = model_usage_metrics(usage, context_window_tokens);
+                if let Ok(mut guard) = self.tool_context.write() {
+                    guard.resource_meter = Some(s20_tool_refactor::ResourceMeter {
+                        prompt_tokens: Some(metrics.prompt_tokens),
+                        context_window_tokens: metrics.context_window_tokens,
+                    });
+                }
                 let span = tracing::Span::current();
                 span.record("prompt_tokens", metrics.prompt_tokens);
                 span.record("completion_tokens", metrics.completion_tokens);
@@ -986,6 +1074,47 @@ impl Agent {
         ));
         Ok(TurnOutcome::Complete(content))
     }
+}
+
+fn extract_tool_call_records(messages: &[ChatCompletionRequestMessage]) -> Vec<ToolCallRecord> {
+    let mut pending = std::collections::BTreeMap::<String, (String, String)>::new();
+    let mut records = Vec::new();
+    for msg in messages {
+        match msg {
+            ChatCompletionRequestMessage::Assistant(assistant) => {
+                if let Some(calls) = &assistant.tool_calls {
+                    for call in calls {
+                        if let ChatCompletionMessageToolCalls::Function(func) = call {
+                            pending.insert(
+                                func.id.clone(),
+                                (func.function.name.clone(), func.function.arguments.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+            ChatCompletionRequestMessage::Tool(tool) => {
+                if let Some((tool_name, arguments)) = pending.remove(&tool.tool_call_id) {
+                    let output = match &tool.content {
+                        async_openai::types::chat::ChatCompletionRequestToolMessageContent::Text(
+                            text,
+                        ) => text.clone(),
+                        async_openai::types::chat::ChatCompletionRequestToolMessageContent::Array(
+                            parts,
+                        ) => format!("{parts:?}"),
+                    };
+                    records.push(ToolCallRecord {
+                        call_id: tool.tool_call_id.clone(),
+                        tool_name,
+                        arguments,
+                        output,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    records
 }
 
 enum TurnOutcome {

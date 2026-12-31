@@ -52,6 +52,8 @@ walkdir = { workspace = true }
 wildmatch = { workspace = true }
 stoolap = { version = "0.5.0", default-features = false }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+s20_tool_refactor = { path = "../s20_tool_refactor" }
+s20_tool_refactor_macros = { path = "../s20_tool_refactor_macros" }
 thiserror = "2.0.21"
 agent-client-protocol = { version = "5.9.0", features = ["stdio"], default-features = false }
 rmcp = { version = "3.16.0", default-features = false, features = ["client", "transport-child-process"] }

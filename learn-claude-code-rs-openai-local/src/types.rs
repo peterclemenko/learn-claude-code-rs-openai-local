@@ -263,6 +263,7 @@ fn validate_tool_names(tools: &[String], owner: &str) -> Result<()> {
         if !matches!(
             tool.as_str(),
             "bash"
+                | "shell_exec"
                 | "read_file"
                 | "write_file"
                 | "edit_file"

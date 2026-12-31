@@ -5,15 +5,50 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use s20_tool_refactor::{ToolContext, ToolRisk, ToonToolInput};
+use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
 };
 use tracing::instrument;
 
-use crate::types::{parse_toon_field, toon_table};
+use crate::{
+    teams::worktree::resolve_contained_lane_path,
+    types::{parse_toon_field, toon_table},
+};
 
 use super::ToonTool;
+
+/// Typed input payload for [`ReadFileTool`], derived via [`ToonToolInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToonToolInput)]
+#[tool_input(name = "read_file", risk = "Read")]
+pub struct ReadFileInput {
+    /// Relative or workspace-contained path to read.
+    pub path: String,
+}
+
+/// Typed input payload for [`WriteFileTool`], derived via [`ToonToolInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToonToolInput)]
+#[tool_input(name = "write_file", risk = "Write")]
+pub struct WriteFileInput {
+    /// Relative or workspace-contained path to write.
+    pub path: String,
+    /// Full UTF-8 text content to write atomically.
+    pub content: String,
+}
+
+/// Typed input payload for [`EditFileTool`], derived via [`ToonToolInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToonToolInput)]
+#[tool_input(name = "edit_file", risk = "Write")]
+pub struct EditFileInput {
+    /// Relative or workspace-contained path to edit.
+    pub path: String,
+    /// Exact existing substring to replace (must occur once).
+    pub old_string: String,
+    /// Replacement substring.
+    pub new_string: String,
+}
 
 const MAX_FILE_OUTPUT_BYTES: usize = 64 * 1024;
 const TRUNCATION_MARKER: &str = "\n...[truncated; file output limited to fit 64 KiB]";
@@ -24,7 +59,7 @@ pub struct ReadFileTool;
 #[async_trait]
 impl ToonTool for ReadFileTool {
     fn name(&self) -> &'static str {
-        "read_file"
+        ReadFileInput::tool_name()
     }
 
     fn description(&self) -> &'static str {
@@ -32,11 +67,15 @@ impl ToonTool for ReadFileTool {
     }
 
     fn parameters_signature(&self) -> &'static str {
-        "read_file[1]{path}:"
+        ReadFileInput::parameters_signature()
     }
 
     fn result_signature(&self) -> &'static str {
         "read_result[1]{path,content}:"
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ReadFileInput::risk()
     }
 
     #[instrument(name = "tool.file.read", skip(self, payload))]
@@ -73,7 +112,7 @@ pub struct WriteFileTool;
 #[async_trait]
 impl ToonTool for WriteFileTool {
     fn name(&self) -> &'static str {
-        "write_file"
+        WriteFileInput::tool_name()
     }
 
     fn description(&self) -> &'static str {
@@ -81,11 +120,15 @@ impl ToonTool for WriteFileTool {
     }
 
     fn parameters_signature(&self) -> &'static str {
-        "write_file[1]{path,content}:"
+        WriteFileInput::parameters_signature()
     }
 
     fn result_signature(&self) -> &'static str {
         "write_result[1]{path,status}:"
+    }
+
+    fn risk(&self) -> ToolRisk {
+        WriteFileInput::risk()
     }
 
     #[instrument(name = "tool.file.write", skip(self, payload))]
@@ -107,7 +150,7 @@ pub struct EditFileTool;
 #[async_trait]
 impl ToonTool for EditFileTool {
     fn name(&self) -> &'static str {
-        "edit_file"
+        EditFileInput::tool_name()
     }
 
     fn description(&self) -> &'static str {
@@ -115,11 +158,15 @@ impl ToonTool for EditFileTool {
     }
 
     fn parameters_signature(&self) -> &'static str {
-        "edit_file[1]{path,old_string,new_string}:"
+        EditFileInput::parameters_signature()
     }
 
     fn result_signature(&self) -> &'static str {
         "edit_result[1]{path,status}:"
+    }
+
+    fn risk(&self) -> ToolRisk {
+        EditFileInput::risk()
     }
 
     #[instrument(name = "tool.file.edit", skip(self, payload))]
@@ -157,6 +204,21 @@ impl ToonTool for EditFileTool {
             &[path.to_string_lossy().into_owned(), "edited".to_owned()],
         ))
     }
+}
+
+pub(crate) async fn resolve_file_path_for_context(
+    requested: &str,
+    context: &ToolContext,
+    allow_missing: bool,
+) -> Result<PathBuf> {
+    if let (Some(lane_root), Some(lane)) = (
+        context.worktree_lane_root.as_deref(),
+        context.worktree_lane.as_deref(),
+    ) {
+        let lane_dir = resolve_contained_lane_path(lane_root, lane)?;
+        return resolve_file_path_under_root(requested, Some(&lane_dir), allow_missing).await;
+    }
+    resolve_file_path(requested, allow_missing).await
 }
 
 async fn resolve_file_path(requested: &str, allow_missing: bool) -> Result<PathBuf> {

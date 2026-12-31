@@ -184,7 +184,10 @@ impl PermissionManager {
     pub(crate) fn allow_all_for_tests() -> Self {
         let tool_configs = [
             "bash",
+            "shell_exec",
             "read_file",
+            "write_file",
+            "edit_file",
             "todo_write",
             "delegate_task",
             "memory",
@@ -237,6 +240,27 @@ impl PermissionManager {
         })
     }
 
+    pub(crate) fn check_with_risk(
+        &self,
+        tool_name: &str,
+        payload: &str,
+        risk: s20_tool_refactor::ToolRisk,
+    ) -> (PermissionBehavior, String) {
+        if risk != s20_tool_refactor::ToolRisk::Read
+            && (self.mode() == PermissionMode::Plan
+                || self
+                    .active_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.name == "strict"))
+        {
+            return (
+                PermissionBehavior::Deny,
+                format!("Strict and plan profiles deny {risk}-risk tool '{tool_name}'"),
+            );
+        }
+        self.check(tool_name, payload)
+    }
+
     pub(crate) fn check(&self, tool_name: &str, payload: &str) -> (PermissionBehavior, String) {
         let config = self.tool_configs.get(tool_name);
         let value = match permission_value(tool_name, payload) {
@@ -271,7 +295,7 @@ impl PermissionManager {
             PermissionMode::Default | PermissionMode::Auto => {}
         }
 
-        if matches!(tool_name, "bash" | "background_run")
+        if matches!(tool_name, "bash" | "background_run" | "shell_exec")
             && (config.is_some_and(|config| config.safety_checks_enabled)
                 || self
                     .active_profile
@@ -592,6 +616,9 @@ fn matching_rule<'a>(
 }
 
 fn permission_value(tool_name: &str, payload: &str) -> Result<String> {
+    if tool_name == "shell_exec" {
+        return crate::tools::parse_shell_exec_input(payload).map(|input| input.command);
+    }
     let field = match tool_name {
         "bash" | "background_run" => "command",
         "read_file" | "write_file" | "edit_file" => "path",

@@ -1,5 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use s20_tool_refactor::{ToolRisk, ToonToolInput};
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -10,6 +12,14 @@ use crate::types::{parse_toon_field, toon_string};
 
 use super::ToonTool;
 
+/// Typed input payload for [`BashTool`], derived via [`ToonToolInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToonToolInput)]
+#[tool_input(name = "bash", risk = "High")]
+pub struct BashInput {
+    /// Shell command string to execute.
+    pub command: String,
+}
+
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 const OUTPUT_TRUNCATION_MARKER: &str = "...[truncated at 64 KiB]";
 
@@ -18,7 +28,7 @@ pub struct BashTool;
 #[async_trait]
 impl ToonTool for BashTool {
     fn name(&self) -> &'static str {
-        "bash"
+        BashInput::tool_name()
     }
 
     fn description(&self) -> &'static str {
@@ -26,11 +36,15 @@ impl ToonTool for BashTool {
     }
 
     fn parameters_signature(&self) -> &'static str {
-        "bash[1]{command}:"
+        BashInput::parameters_signature()
     }
 
     fn result_signature(&self) -> &'static str {
         "exec_result[1]{exit_code,stdout,stderr}:"
+    }
+
+    fn risk(&self) -> ToolRisk {
+        BashInput::risk()
     }
 
     #[instrument(name = "tool.bash.execute", skip(self, payload))]

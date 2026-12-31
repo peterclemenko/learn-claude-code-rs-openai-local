@@ -136,6 +136,9 @@ pub struct InferenceProfile {
     /// Optional soft daily request quota guard emitting warnings via tracing.
     #[serde(default)]
     pub daily_quota_guard: Option<u32>,
+    /// Optional total context window budget in tokens (prompt + reply headroom).
+    #[serde(default)]
+    pub context_window_tokens: Option<usize>,
 }
 
 impl InferenceProfile {
@@ -168,6 +171,12 @@ impl InferenceProfile {
             ensure!(
                 limit > 0,
                 "Inference profile '{profile_name}' daily_quota_guard must be greater than zero"
+            );
+        }
+        if let Some(window) = self.context_window_tokens {
+            ensure!(
+                window > 0,
+                "Inference profile '{profile_name}' context_window_tokens must be greater than zero"
             );
         }
 
@@ -310,6 +319,7 @@ impl InferenceConfig {
                 supports_tools: true,
                 retry_after_header: false,
                 daily_quota_guard: None,
+                context_window_tokens: None,
             },
         );
         Self {
@@ -672,6 +682,18 @@ impl ProfiledInferenceClient {
         &self.profile
     }
 
+    /// Executes a chat completion request through this profiled client.
+    ///
+    /// # Errors
+    /// Returns an error if payload construction, HTTP transport, or response
+    /// decoding fails.
+    pub async fn complete_chat(
+        &self,
+        request: CreateChatCompletionRequest,
+    ) -> Result<CreateChatCompletionResponse> {
+        <Self as ChatCompletionClient>::complete(self, request).await
+    }
+
     fn openai_endpoint(&self) -> String {
         let base = self.profile.base_url.trim_end_matches('/');
         if base.ends_with("/chat/completions") {
@@ -993,7 +1015,78 @@ impl ProfiledInferenceClient {
         if self.profile.kind == InferenceProfileKind::AppleAiLocal {
             retain_documented_ai_local_chat_fields(obj);
         }
+        self.enforce_context_window_budget(obj);
         Ok((value, tool_aliases))
+    }
+
+    /// Clamps `max_tokens` / `max_completion_tokens` and compacts non-system
+    /// message/tool history when `context_window_tokens` is configured so
+    /// prompt + reply headroom never exceeds the profile's window.
+    fn enforce_context_window_budget(&self, obj: &mut serde_json::Map<String, Value>) {
+        let Some(window) = self.profile.context_window_tokens else {
+            return;
+        };
+        let span = tracing::Span::current();
+        span.record("inference.context_window_tokens", window as i64);
+
+        let requested_reply = obj
+            .get("max_tokens")
+            .or_else(|| obj.get("max_completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(512) as usize;
+        let max_headroom = (window / 2).max(1);
+        let reply_headroom = requested_reply
+            .min(max_headroom)
+            .min(window.saturating_sub(1).max(1));
+        let prompt_budget = window.saturating_sub(reply_headroom);
+        span.record("inference.prompt_budget_tokens", prompt_budget as i64);
+
+        // Compact oldest non-system messages if estimated prompt tokens exceed prompt_budget.
+        while estimated_payload_prompt_tokens(obj) > prompt_budget {
+            let Some(Value::Array(messages)) = obj.get_mut("messages") else {
+                break;
+            };
+            let drop_idx = messages
+                .iter()
+                .position(|m| m.get("role").and_then(Value::as_str) != Some("system"));
+            if let Some(idx) = drop_idx {
+                if messages.len() > 2 {
+                    messages.remove(idx);
+                    continue;
+                }
+                if let Some(content) = messages[idx].get("content").and_then(Value::as_str) {
+                    let max_chars = prompt_budget.saturating_mul(3).max(16);
+                    if content.len() > max_chars {
+                        let truncated: String = content.chars().take(max_chars).collect();
+                        let bounded = format!(
+                            "toon_compacted[1]{{body}}:\n\"{}\"",
+                            truncated.replace('"', "\\\"")
+                        );
+                        messages[idx]["content"] = Value::String(bounded);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        let prompt_tokens = estimated_payload_prompt_tokens(obj);
+        let remaining_reply = window.saturating_sub(prompt_tokens).max(1) as u64;
+        if let Some(val) = obj.get_mut("max_tokens") {
+            let current = val.as_u64().unwrap_or(remaining_reply);
+            *val = Value::Number(serde_json::Number::from(current.min(remaining_reply)));
+        } else {
+            obj.insert(
+                "max_tokens".to_owned(),
+                Value::Number(serde_json::Number::from(
+                    (reply_headroom as u64).min(remaining_reply),
+                )),
+            );
+        }
+        if let Some(val) = obj.get_mut("max_completion_tokens") {
+            let current = val.as_u64().unwrap_or(remaining_reply);
+            *val = Value::Number(serde_json::Number::from(current.min(remaining_reply)));
+        }
     }
 
     fn build_ollama_payload(&self, request: &CreateChatCompletionRequest) -> Result<Value> {
@@ -1105,6 +1198,18 @@ impl ProfiledInferenceClient {
     }
 }
 
+fn estimated_payload_prompt_tokens(obj: &serde_json::Map<String, Value>) -> usize {
+    let msg_bytes = obj
+        .get("messages")
+        .and_then(|v| serde_json::to_vec(v).ok())
+        .map_or(0, |b| b.len());
+    let tool_bytes = obj
+        .get("tools")
+        .and_then(|v| serde_json::to_vec(v).ok())
+        .map_or(0, |b| b.len());
+    msg_bytes.saturating_add(tool_bytes).div_ceil(4)
+}
+
 fn retain_documented_ai_local_chat_fields(obj: &mut serde_json::Map<String, Value>) {
     const ALLOWED_KEYS: &[&str] = &[
         "model",
@@ -1161,6 +1266,8 @@ impl ChatCompletionClient for ProfiledInferenceClient {
             inference.retry_after_ms = tracing::field::Empty,
             inference.quota_remaining = tracing::field::Empty,
             inference.cached_tokens = tracing::field::Empty,
+            inference.context_window_tokens = tracing::field::Empty,
+            inference.prompt_budget_tokens = tracing::field::Empty,
             error.kind = tracing::field::Empty,
             error.type = tracing::field::Empty,
             error.message = tracing::field::Empty,
@@ -1325,6 +1432,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         }
     }
 
@@ -1413,7 +1521,8 @@ mod tests {
         assert_eq!(name, "iOS_local_llm_server");
         assert_eq!(profile.kind, InferenceProfileKind::AppleLocalLlmServer);
         assert_eq!(profile.resolved_model(), "permissive");
-        assert!(!profile.supports_tools);
+        assert!(profile.supports_tools);
+        assert_eq!(profile.context_window_tokens, Some(8192));
         assert!(profile.retry_after_header);
 
         let ai_local_raw = raw.replace(
@@ -1563,6 +1672,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: Some(10),
+            context_window_tokens: None,
         };
         let client = ProfiledInferenceClient::from_profile_with_token(
             "apple_local_llm_server",
@@ -1678,6 +1788,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: Some(50),
+            context_window_tokens: None,
         };
         let client =
             ProfiledInferenceClient::from_profile("apple_local_llm_server", profile).unwrap();
@@ -1746,6 +1857,7 @@ mod tests {
             supports_tools: false,
             retry_after_header: true,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let client =
             ProfiledInferenceClient::from_profile("apple_local_llm_server", profile).unwrap();
@@ -1979,6 +2091,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let err_client =
             ProfiledInferenceClient::from_profile("iOS_ai_local", err_profile).unwrap();
@@ -2082,6 +2195,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let client = ProfiledInferenceClient::from_profile("iOS_ai_local", profile).unwrap();
         let req = CreateChatCompletionRequestArgs::default()
@@ -2133,6 +2247,7 @@ mod tests {
             supports_tools: true,
             retry_after_header: false,
             daily_quota_guard: None,
+            context_window_tokens: None,
         };
         let unreachable_client =
             ProfiledInferenceClient::from_profile("iOS_ai_local", unreachable_profile).unwrap();
@@ -2168,5 +2283,138 @@ mod tests {
             has_unreachable,
             "expected error.kind = endpoint_unreachable attribute on span"
         );
+    }
+
+    #[test]
+    fn rejects_zero_context_window_tokens() {
+        let mut profile = base_profile(
+            InferenceProfileKind::AppleLocalLlmServer,
+            Some("permissive"),
+        );
+        profile.context_window_tokens = Some(0);
+        let err = profile
+            .validate("iOS_local_llm_server")
+            .expect_err("context_window_tokens=0 must be rejected");
+        assert!(err.to_string().contains("context_window_tokens"));
+    }
+
+    #[test]
+    fn clamps_8192_context_window_prompt_and_reply_headroom() {
+        let mut profile = base_profile(
+            InferenceProfileKind::AppleLocalLlmServer,
+            Some("permissive"),
+        );
+        profile.context_window_tokens = Some(8192);
+        let client =
+            ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+
+        let big_tool_output = "x".repeat(40_000);
+        let req = CreateChatCompletionRequestArgs::default()
+            .model("permissive")
+            .max_tokens(16_384u32)
+            .messages(vec![
+                ChatCompletionRequestSystemMessageArgs::default()
+                    .content("System identity")
+                    .build()
+                    .unwrap()
+                    .into(),
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content(big_tool_output)
+                    .build()
+                    .unwrap()
+                    .into(),
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("Final question")
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let (payload, _) = client.build_openai_payload_with_aliases(&req).unwrap();
+        let prompt_tokens = super::estimated_payload_prompt_tokens(payload.as_object().unwrap());
+        let max_tokens = payload["max_tokens"].as_u64().unwrap() as usize;
+        assert!(
+            prompt_tokens + max_tokens <= 8192,
+            "prompt ({prompt_tokens}) + max_tokens ({max_tokens}) exceeded 8192"
+        );
+    }
+
+    #[tokio::test]
+    async fn otel_context_window_budget_emits_required_span_attributes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let reply = serde_json::json!({
+                "id": "chatcmpl-ctx",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "permissive",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "total_tokens": 12,
+                    "prompt_tokens_details": {"cached_tokens": 4}
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut profile = base_profile(
+            InferenceProfileKind::AppleLocalLlmServer,
+            Some("permissive"),
+        );
+        profile.base_url = format!("http://{addr}/v1");
+        profile.context_window_tokens = Some(8192);
+        let client =
+            ProfiledInferenceClient::from_profile("iOS_local_llm_server", profile).unwrap();
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("otel_ctx_window")));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                client.complete(sample_request_with_tool()),
+            )
+            .await
+            .expect("otel_context_window_budget timed out after 3s")
+            .unwrap();
+        }
+        server.await.unwrap();
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        provider.shutdown().unwrap();
+
+        let req_span = spans
+            .iter()
+            .find(|s| s.name == "inference.request")
+            .expect("inference.request span");
+        let has_attr = |k: &str| req_span.attributes.iter().any(|kv| kv.key.as_str() == k);
+        assert!(has_attr("inference.profile"));
+        assert!(has_attr("inference.context_window_tokens"));
+        assert!(has_attr("inference.prompt_budget_tokens"));
+        assert!(has_attr("inference.cached_tokens"));
+        assert!(has_attr("inference.status"));
     }
 }

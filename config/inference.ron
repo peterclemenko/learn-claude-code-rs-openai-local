@@ -9,7 +9,7 @@
 // ============================================================================
 
 InferenceConfig(
-    active_profile: "iOS_ai_local",
+    active_profile: "local_gpu",
     profiles: {
         "local_gpu": InferenceProfile(
             kind: OpenAiCompatible,
@@ -24,17 +24,17 @@ InferenceConfig(
         ),
         "iOS_local_llm_server": InferenceProfile(
             kind: AppleLocalLlmServer,
-            base_url: "http://10.15.186.101:8080/api/v1",
+            base_url: "http://10.15.186.101:8080/v1",
             api_style: OpenAi,
             // Local LLM Server (id6757007308) serves Apple's built-in Apple
-            // Intelligence model; `model: None` is permitted and uses the
-            // server's fixed identifier when a request payload requires one.
+            // Intelligence model (`Some("permissive")`, `Some("base")`, or `None`).
             model: Some("permissive"),
             auth_env: None,
             request_timeout_secs: 120,
-            supports_tools: false,
+            supports_tools: true,
             retry_after_header: true,
             daily_quota_guard: Some(500),
+            context_window_tokens: Some(8192),
         ),
         "iOS_ai_local": InferenceProfile(
             kind: AppleAiLocal,

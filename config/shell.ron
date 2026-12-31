@@ -1,0 +1,19 @@
+// ============================================================================
+// Native Shell Execution Configuration (RON)
+// Project: learn-claude-code-rs-openai-local
+//
+// Supported `kind` values:
+//   - `Bash`: binary `"bash"`, default args `["--noprofile", "--norc", "-c"]`
+//   - `Nu`:   binary `"nu"`,   default args `["--no-config-file", "-c"]`
+//   - `Posh`: binary `"pwsh"`, default args `["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]`
+// ============================================================================
+
+ShellConfig(
+    enabled: true,
+    kind: Bash,
+    binary_path: None,
+    default_timeout_secs: 30,
+    max_timeout_secs: 300,
+    max_output_bytes: 32768,
+    args_prefix: None,
+)

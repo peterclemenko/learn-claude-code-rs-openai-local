@@ -1,0 +1,27 @@
+// ============================================================================
+// Agent Evaluation Suites Configuration (RON)
+// Project: learn-claude-code-rs-openai-local
+// ============================================================================
+
+EvalSuitesManifest(
+    version: 1,
+    default_inference_profile: "iOS_local_llm_server",
+    worktree_lane_prefix: "s21-eval",
+    suites: [
+        (
+            id: "bug_fix",
+            enabled: true,
+            description: "Deterministic bug-fix suite with protected test immutability.",
+        ),
+        (
+            id: "file_lookup",
+            enabled: true,
+            description: "Trajectory-evidence suite requiring tool reads before answering.",
+        ),
+        (
+            id: "shell_exec",
+            enabled: true,
+            description: "Multi-shell (Bash/Nu/Posh) evaluation suite over s20 ToolRouter.",
+        ),
+    ],
+)

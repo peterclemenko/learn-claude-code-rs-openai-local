@@ -3,6 +3,8 @@ mod bash;
 mod cron;
 mod file;
 mod memory;
+pub mod shell_config;
+pub mod shell_exec;
 mod system_prompt;
 mod task_inspection;
 mod tasks;
@@ -12,28 +14,35 @@ pub use worktree::WorktreeTool;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
 use anyhow::{Context, Result};
 use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
 use async_trait::async_trait;
+use s20_tool_refactor::{ToolContext, ToolOutcome, ToolRisk, ToolSource};
 use tracing::{Instrument, info, instrument};
 
 use crate::{
     error_recovery::{ErrorKind, ErrorRecoveryEngine, RecoveryAction},
     hooks::{HookContext, HookDecision, HookDispatcher, HookEvent},
-    mcp::{McpToolRouter, RegisteredMcpTool, normalized_call_toon},
+    mcp::{McpRisk, McpToolRouter, RegisteredMcpTool, normalized_call_toon},
     permission::{PermissionBehavior, PermissionManager},
     types::toon_table,
 };
+
+/// Unified router alias for native and `s19` MCP tool dispatch.
+pub type ToolRouter = ToolRegistry;
 
 pub(crate) use background::BackgroundTool;
 pub use bash::BashTool;
 pub(crate) use cron::{GetCronTool, ListCronTool, ManageCronTool, ScheduleCronTool};
 pub use file::{EditFileTool, ReadFileTool, WriteFileTool};
 pub use memory::MemoryTool;
+pub use shell_config::{ShellConfig, ShellKind};
+pub(crate) use shell_exec::parse_shell_exec_input;
+pub use shell_exec::{ShellExecInput, ShellExecTool};
 pub use system_prompt::SelectSystemPromptTool;
 pub use task_inspection::TaskInspectionTool;
 pub use tasks::TaskManagementTool;
@@ -47,6 +56,9 @@ pub trait ToonTool: Send + Sync {
     fn description(&self) -> &'static str;
     fn parameters_signature(&self) -> &'static str;
     fn result_signature(&self) -> &'static str;
+    fn risk(&self) -> s20_tool_refactor::ToolRisk {
+        s20_tool_refactor::ToolRisk::Read
+    }
     async fn execute(&self, payload: &str) -> Result<String>;
 }
 
@@ -78,6 +90,7 @@ pub struct ToolRegistry {
     recovery: Arc<ErrorRecoveryEngine>,
     failure_attempts: Mutex<BTreeMap<String, u32>>,
     mcp: Option<Arc<McpToolRouter>>,
+    context: Arc<RwLock<ToolContext>>,
 }
 
 #[async_trait]
@@ -116,6 +129,7 @@ impl ToolRegistry {
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
             mcp: None,
+            context: Arc::new(RwLock::new(ToolContext::default())),
         }
     }
 
@@ -131,6 +145,7 @@ impl ToolRegistry {
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
             mcp: None,
+            context: Arc::new(RwLock::new(ToolContext::default())),
         }
     }
 
@@ -143,6 +158,42 @@ impl ToolRegistry {
         let mut registry = Self::with_permissions_and_hooks(permissions, hooks, recovery);
         registry.mcp = Some(mcp);
         registry
+    }
+
+    pub fn with_context(mut self, context: Arc<RwLock<ToolContext>>) -> Self {
+        self.context = context;
+        self
+    }
+
+    pub fn context_snapshot(&self) -> ToolContext {
+        self.context
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worktree_lane(
+        &self,
+        lane: impl Into<String>,
+        root: impl Into<std::path::PathBuf>,
+    ) {
+        let mut guard = self
+            .context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.worktree_lane = Some(lane.into());
+        guard.worktree_lane_root = Some(root.into());
+    }
+
+    pub fn openai_tools_for_profile(
+        &self,
+        supports_tools: bool,
+    ) -> Result<Option<Vec<ChatCompletionTools>>> {
+        if !supports_tools {
+            return Ok(None);
+        }
+        self.openai_tools().map(Some)
     }
 
     pub fn register(&mut self, tool: impl ToonTool + 'static) {
@@ -217,17 +268,36 @@ impl ToolRegistry {
     }
 
     pub async fn dispatch_with_metrics(&self, name: &str, payload: &str) -> Result<ToolExecution> {
+        let context = self.context_snapshot();
+        self.dispatch_with_context(name, payload, &context).await
+    }
+
+    pub async fn dispatch_with_context(
+        &self,
+        name: &str,
+        payload: &str,
+        context: &ToolContext,
+    ) -> Result<ToolExecution> {
         if let Some(mcp) = &self.mcp
             && let Some(registered) = mcp.get(name)?
         {
             return self
-                .dispatch_mcp_with_metrics(mcp, &registered, payload)
+                .dispatch_mcp_with_metrics(mcp, &registered, payload, context)
                 .await;
         }
+        let worktree_lane = context.worktree_lane_label();
+        let inference_profile = context.inference_profile_label();
         let Some(tool) = self.tools.get(name) else {
             let span = tracing::info_span!(
                 "tool.execution",
                 tool = name,
+                tool.name = name,
+                tool.source = ToolSource::Native.as_str(),
+                tool.risk = ToolRisk::Read.as_str(),
+                tool.outcome = ToolOutcome::Error.as_str(),
+                tool.duration_ms = 0_i64,
+                worktree.lane = worktree_lane,
+                inference.profile = inference_profile,
                 input_bytes = payload.len(),
                 estimated_input_tokens = estimated_tokens(payload.len()),
                 output_bytes = tracing::field::Empty,
@@ -284,7 +354,8 @@ impl ToolRegistry {
             let mut permissions = permissions.lock().map_err(|error| {
                 anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
             })?;
-            let (behavior, reason) = permissions.check(name, &effective_payload);
+            let (behavior, reason) =
+                permissions.check_with_risk(name, &effective_payload, tool.risk());
             match behavior {
                 PermissionBehavior::Allow => (true, None),
                 PermissionBehavior::Deny => {
@@ -304,9 +375,17 @@ impl ToolRegistry {
         };
 
         let input_bytes = effective_payload.len();
+        let tool_risk = tool.risk();
         let span = tracing::info_span!(
             "tool.execution",
             tool = name,
+            tool.name = name,
+            tool.source = ToolSource::Native.as_str(),
+            tool.risk = tool_risk.as_str(),
+            tool.outcome = tracing::field::Empty,
+            tool.duration_ms = tracing::field::Empty,
+            worktree.lane = worktree_lane,
+            inference.profile = inference_profile,
             input_bytes,
             estimated_input_tokens = estimated_tokens(input_bytes),
             output_bytes = tracing::field::Empty,
@@ -321,9 +400,36 @@ impl ToolRegistry {
         );
         let started_at = Instant::now();
         let result = if allowed {
-            tool.execute(&effective_payload)
-                .instrument(span.clone())
-                .await
+            if matches!(name, "read_file" | "write_file" | "edit_file")
+                && context.worktree_lane_root.is_some()
+                && context.worktree_lane.is_some()
+            {
+                if let Ok(requested_path) =
+                    crate::types::parse_toon_field(&effective_payload, name, "path")
+                {
+                    if let Err(containment_err) = file::resolve_file_path_for_context(
+                        &requested_path,
+                        context,
+                        name == "write_file",
+                    )
+                    .await
+                    {
+                        Err(containment_err)
+                    } else {
+                        tool.execute(&effective_payload)
+                            .instrument(span.clone())
+                            .await
+                    }
+                } else {
+                    tool.execute(&effective_payload)
+                        .instrument(span.clone())
+                        .await
+                }
+            } else {
+                tool.execute(&effective_payload)
+                    .instrument(span.clone())
+                    .await
+            }
         } else {
             Ok(format!(
                 "Permission denied for tool '{name}': {}",
@@ -343,6 +449,11 @@ impl ToolRegistry {
                 output
             }
             Err(tool_error) => {
+                span.record("tool.outcome", ToolOutcome::Error.as_str());
+                span.record(
+                    "tool.duration_ms",
+                    i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                );
                 return self
                     .handle_tool_error(
                         name,
@@ -386,6 +497,18 @@ impl ToolRegistry {
         span.record("output_bytes", metrics.output_bytes);
         span.record("estimated_output_tokens", metrics.estimated_output_tokens);
         span.record("duration_ms", metrics.duration_ms);
+        span.record(
+            "tool.duration_ms",
+            i64::try_from(metrics.duration_ms).unwrap_or(i64::MAX),
+        );
+        span.record(
+            "tool.outcome",
+            if allowed {
+                ToolOutcome::Success.as_str()
+            } else {
+                ToolOutcome::Denied.as_str()
+            },
+        );
         span.record("succeeded", metrics.succeeded);
         info!(
             parent: &span,
@@ -406,10 +529,29 @@ impl ToolRegistry {
         router: &McpToolRouter,
         registered: &RegisteredMcpTool,
         payload: &str,
+        context: &ToolContext,
     ) -> Result<ToolExecution> {
-        let lane = crate::acp::current_session_cwd()
-            .filter(|cwd| std::env::current_dir().is_ok_and(|root| root != *cwd))
-            .map(|cwd| cwd.display().to_string());
+        let lane = context.worktree_lane.clone().or_else(|| {
+            crate::acp::current_session_cwd()
+                .filter(|cwd| std::env::current_dir().is_ok_and(|root| root != *cwd))
+                .map(|cwd| cwd.display().to_string())
+        });
+        let tool_risk = match registered.risk {
+            McpRisk::Read => ToolRisk::Read,
+            McpRisk::Write => ToolRisk::Write,
+            McpRisk::High => ToolRisk::High,
+        };
+        let span = tracing::info_span!(
+            "tool.execution",
+            tool = %registered.exposed_name,
+            tool.name = %registered.exposed_name,
+            tool.source = ToolSource::Mcp.as_str(),
+            tool.risk = tool_risk.as_str(),
+            tool.outcome = tracing::field::Empty,
+            tool.duration_ms = tracing::field::Empty,
+            worktree.lane = lane.as_deref().unwrap_or("none"),
+            inference.profile = context.inference_profile_label(),
+        );
         let mut effective_payload = normalized_call_toon(registered, payload, lane.as_deref())?;
         let pre_hook = self
             .hooks
@@ -513,14 +655,20 @@ impl ToolRegistry {
         let output = match result {
             Ok(output) => output,
             Err(error) => {
+                span.record("tool.outcome", ToolOutcome::Error.as_str());
+                span.record(
+                    "tool.duration_ms",
+                    i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                );
                 return self
                     .handle_tool_error(
                         &registered.exposed_name,
                         &effective_payload,
                         error.to_string(),
                         duration_ms,
-                        &tracing::Span::current(),
+                        &span,
                     )
+                    .instrument(span.clone())
                     .await;
             }
         };
@@ -541,6 +689,18 @@ impl ToolRegistry {
             output.push_str("\n\nHook reminder (TOON):\n");
             output.push_str(&reminder);
         }
+        span.record(
+            "tool.outcome",
+            if allowed {
+                ToolOutcome::Success.as_str()
+            } else {
+                ToolOutcome::Denied.as_str()
+            },
+        );
+        span.record(
+            "tool.duration_ms",
+            i64::try_from(duration_ms).unwrap_or(i64::MAX),
+        );
         Ok(Self::mcp_execution(
             &registered.exposed_name,
             payload,
@@ -1342,5 +1502,387 @@ mod tests {
             }
             Ok("probe output".to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod s20_tests {
+    use std::{
+        fs,
+        sync::{Arc, Mutex, RwLock},
+    };
+
+    use opentelemetry::{Value, trace::TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use s20_tool_refactor::{ToolContext, ToolRisk, ToonToolInput};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    use crate::{
+        error_recovery::ErrorRecoveryEngine,
+        hooks::{HookContext, HookDispatcher, HookSubscriber},
+        mcp::McpToolRouter,
+        permission::PermissionManager,
+        tasks::{NoopTaskBackend, TaskBackend},
+        teams::worktree::{WorktreeManager, WorktreeManagerConfig},
+        tools::{
+            BashTool, EditFileTool, ReadFileTool, ShellConfig, ShellExecInput, ShellExecTool,
+            ToolRouter, WriteFileTool,
+            bash::BashInput,
+            file::{EditFileInput, ReadFileInput, WriteFileInput},
+        },
+    };
+
+    #[test]
+    fn macro_generated_spec_and_toon_parity() {
+        assert_eq!(BashInput::tool_name(), "bash");
+        assert_eq!(BashInput::risk(), ToolRisk::High);
+        assert_eq!(BashInput::toon_signature(), "bash[1]{command}:");
+        assert_eq!(BashInput::schema_fields().len(), 1);
+        assert!(BashInput::schema_fields()[0].required);
+
+        assert_eq!(ReadFileInput::tool_name(), "read_file");
+        assert_eq!(ReadFileInput::risk(), ToolRisk::Read);
+        assert_eq!(ReadFileInput::toon_signature(), "read_file[1]{path}:");
+
+        assert_eq!(WriteFileInput::tool_name(), "write_file");
+        assert_eq!(WriteFileInput::risk(), ToolRisk::Write);
+        assert_eq!(
+            WriteFileInput::toon_signature(),
+            "write_file[1]{path,content}:"
+        );
+
+        assert_eq!(EditFileInput::tool_name(), "edit_file");
+        assert_eq!(EditFileInput::risk(), ToolRisk::Write);
+        assert_eq!(
+            EditFileInput::toon_signature(),
+            "edit_file[1]{path,old_string,new_string}:"
+        );
+
+        assert_eq!(ShellExecInput::tool_name(), "shell_exec");
+        assert_eq!(ShellExecInput::risk(), ToolRisk::High);
+        assert_eq!(
+            ShellExecInput::toon_signature(),
+            "shell_exec[1]{command,timeout_secs,worktree_lane}:"
+        );
+        let shell_fields = ShellExecInput::schema_fields();
+        assert_eq!(shell_fields.len(), 3);
+        assert!(shell_fields[0].required);
+        assert!(!shell_fields[1].required);
+        assert!(shell_fields[2].required);
+    }
+
+    #[tokio::test]
+    async fn unified_router_rejects_invalid_inputs_and_s18_symlink_escapes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lane_root = temp.path().join("lanes");
+        let lane_dir = lane_root.join("lane-a");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&lane_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), lane_dir.join("escape.txt"))
+            .unwrap();
+
+        let context = ToolContext::default()
+            .with_worktree_lane_root(&lane_root)
+            .with_worktree_lane("lane-a")
+            .with_inference_profile("local_gpu")
+            .with_team_id("team-1")
+            .with_worker_id("worker-1")
+            .with_task_id("task-1")
+            .with_attempt(1)
+            .with_epoch(2)
+            .with_trace_id("trace-abc");
+
+        let mut router = ToolRouter::with_permissions_and_hooks(
+            Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+            Arc::new(HookDispatcher::disabled()),
+            Arc::new(ErrorRecoveryEngine::default()),
+        );
+        router.register(ReadFileTool);
+        router.register(WriteFileTool);
+        router.refresh_mcp_tools().await.unwrap();
+        router.register(EditFileTool);
+        router.register(ShellExecTool::with_context(
+            ShellConfig::default(),
+            context.clone(),
+        ));
+
+        // Invalid input on shell_exec is rejected.
+        let bad_shell = router
+            .dispatch_with_context(
+                "shell_exec",
+                r#"{"command":"","worktree_lane":"lane-a"}"#,
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(bad_shell.output.contains("recovery_context"));
+
+        // Symlink escape on read_file is rejected by s18 lane containment.
+        #[cfg(unix)]
+        {
+            let escape_read = router
+                .dispatch_with_context("read_file", r#"{"path":"escape.txt"}"#, &context)
+                .await
+                .unwrap();
+            assert!(escape_read.output.contains("recovery_context"));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_and_plan_recheck_across_s17_wakes_for_native_and_mcp() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let perms_dir = temp.path().join("permissions");
+        fs::create_dir_all(perms_dir.join("profiles/strict")).unwrap();
+        fs::write(
+            perms_dir.join("default.ron"),
+            r#"PermissionDefaults(fallback_mode: Default, active_profile: None, persist_always_allow: false)"#,
+        )
+        .unwrap();
+        fs::write(
+            perms_dir.join("write_file.ron"),
+            r#"ToolPermissionConfig(tool_name: "write_file", default_behavior: Allow, safety_checks_enabled: false, rules: [])"#,
+        )
+        .unwrap();
+        fs::write(
+            perms_dir.join("read_file.ron"),
+            r#"ToolPermissionConfig(tool_name: "read_file", default_behavior: Allow, safety_checks_enabled: false, rules: [])"#,
+        )
+        .unwrap();
+        fs::write(
+            perms_dir.join("profiles/strict/profile.ron"),
+            r#"ProfileConfig(name: "strict", description: "strict", fallback_mode: Plan, enforce_strict_bash_checks: true)"#,
+        )
+        .unwrap();
+
+        let permissions = Arc::new(Mutex::new(PermissionManager::load(&perms_dir).unwrap()));
+        let mcp = Arc::new(McpToolRouter::with_test_tools(
+            "ext_unapproved",
+            vec![rmcp::model::Tool::new(
+                "ping",
+                "Ping external server",
+                Arc::new(serde_json::Map::new()),
+            )],
+        ));
+        let mut router = ToolRouter::with_mcp(
+            Arc::clone(&permissions),
+            Arc::new(HookDispatcher::disabled()),
+            Arc::new(ErrorRecoveryEngine::default()),
+            mcp,
+        );
+        router.register(ReadFileTool);
+        router.register(WriteFileTool);
+        router.refresh_mcp_tools().await.unwrap();
+
+        let target_file = temp.path().join("note.txt");
+        let write_payload = serde_json::json!({
+            "path": target_file.display().to_string(),
+            "content": "hello"
+        })
+        .to_string();
+
+        // Wake 1: Default mode allows WriteFileTool.
+        let wake_1 = router.dispatch("write_file", &write_payload).await.unwrap();
+        assert!(wake_1.contains("written"));
+
+        // Wake 2 (after s17 Idle): switch to plan mode -> Write tool is denied without caching.
+        permissions
+            .lock()
+            .unwrap()
+            .handle_command("/mode plan")
+            .unwrap();
+        let wake_2 = router.dispatch("write_file", &write_payload).await.unwrap();
+        assert!(wake_2.contains("Permission denied for tool 'write_file'"));
+
+        // ReadFileTool remains allowed in plan mode.
+        let read_payload = serde_json::json!({
+            "path": target_file.display().to_string()
+        })
+        .to_string();
+        let read_ok = router.dispatch("read_file", &read_payload).await.unwrap();
+        assert!(read_ok.contains("hello"));
+
+        // Unapproved MCP server is denied.
+        let mcp_name = router
+            .mcp
+            .as_ref()
+            .unwrap()
+            .registered_tools()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("registered MCP tool")
+            .exposed_name;
+        let mcp_denied = router.dispatch(&mcp_name, "{}").await.unwrap();
+        assert!(mcp_denied.contains("mcp_denied"));
+    }
+
+    #[tokio::test]
+    async fn unified_native_and_mcp_routing_respects_supports_tools_and_acp_purity() {
+        let mcp = Arc::new(McpToolRouter::with_test_tools(
+            "demo",
+            vec![rmcp::model::Tool::new(
+                "echo",
+                "Echo",
+                Arc::new(serde_json::Map::new()),
+            )],
+        ));
+        let mut router = ToolRouter::with_mcp(
+            Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+            Arc::new(HookDispatcher::disabled()),
+            Arc::new(ErrorRecoveryEngine::default()),
+            mcp,
+        );
+        router.register(BashTool);
+        router.register(ReadFileTool);
+        router.refresh_mcp_tools().await.unwrap();
+
+        // supports_tools: true returns OpenAI tool definitions for both native and MCP.
+        let enabled = router.openai_tools_for_profile(true).unwrap();
+        assert!(enabled.is_some());
+        assert!(enabled.unwrap().len() >= 3);
+
+        // supports_tools: false strips OpenAI tools and relies on compact TOON catalog.
+        assert!(router.openai_tools_for_profile(false).unwrap().is_none());
+        let catalog = router.summary_toon().unwrap();
+        assert!(catalog.contains("bash"));
+        assert!(catalog.contains("read_file"));
+        assert!(catalog.contains("demo"));
+        assert!(catalog.contains("echo"));
+    }
+
+    #[tokio::test]
+    async fn lock_free_hook_dispatcher_reentry_on_router() {
+        struct ReentrantSubscriber {
+            permissions: Arc<Mutex<PermissionManager>>,
+            tasks: Arc<dyn TaskBackend>,
+            worktrees: Arc<WorktreeManager>,
+        }
+
+        impl HookSubscriber for ReentrantSubscriber {
+            fn on_hook(&self, _context: &HookContext) {
+                let _p = self.permissions.lock().unwrap();
+                let _w = self.worktrees.list_all();
+                let _t = self.tasks.as_ref();
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file_path = temp.path().join("ok.txt");
+        fs::write(&file_path, "reentry_ok").unwrap();
+
+        let permissions = Arc::new(Mutex::new(PermissionManager::allow_all_for_tests()));
+        let tasks: Arc<dyn TaskBackend> = Arc::new(NoopTaskBackend);
+        let hooks = Arc::new(HookDispatcher::disabled());
+        let worktrees = Arc::new(
+            WorktreeManager::new(
+                WorktreeManagerConfig::new(temp.path().join("lanes"), temp.path(), false),
+                Arc::clone(&tasks),
+                Arc::clone(&hooks),
+                Arc::clone(&permissions),
+            )
+            .unwrap(),
+        );
+        hooks
+            .register_subscriber(Arc::new(ReentrantSubscriber {
+                permissions: Arc::clone(&permissions),
+                tasks: Arc::clone(&tasks),
+                worktrees: Arc::clone(&worktrees),
+            }))
+            .unwrap();
+
+        let mut router = ToolRouter::with_permissions_and_hooks(
+            Arc::clone(&permissions),
+            Arc::clone(&hooks),
+            Arc::new(ErrorRecoveryEngine::default()),
+        );
+        router.register(ReadFileTool);
+
+        let payload = serde_json::json!({"path": file_path.display().to_string()}).to_string();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.dispatch("read_file", &payload),
+        )
+        .await
+        .expect("router hooks must not deadlock")
+        .unwrap();
+        assert!(output.contains("reentry_ok"));
+    }
+
+    #[tokio::test]
+    async fn otel_unified_tool_router_emits_required_spans() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("otel-s20-tests")));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file_path = temp.path().join("span.txt");
+        fs::write(&file_path, "span_ok").unwrap();
+
+        let context = Arc::new(RwLock::new(
+            ToolContext::default()
+                .with_worktree_lane("lane-otel")
+                .with_inference_profile("iOS_ai_local"),
+        ));
+        let mut router = ToolRouter::with_permissions_and_hooks(
+            Arc::new(Mutex::new(PermissionManager::allow_all_for_tests())),
+            Arc::new(HookDispatcher::disabled()),
+            Arc::new(ErrorRecoveryEngine::default()),
+        )
+        .with_context(context);
+        router.register(ReadFileTool);
+
+        let payload = serde_json::json!({"path": file_path.display().to_string()}).to_string();
+        let execution = router
+            .dispatch_with_metrics("read_file", &payload)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert!(execution.output.contains("span_ok"));
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        provider.shutdown().unwrap();
+
+        let span = spans
+            .iter()
+            .find(|span| span.name.as_ref() == "tool.execution")
+            .expect("tool.execution span must be exported");
+
+        assert_attr(span, "tool.name", &Value::String("read_file".into()));
+        assert_attr(span, "tool.source", &Value::String("native".into()));
+        assert_attr(span, "tool.risk", &Value::String("read".into()));
+        assert_attr(span, "tool.outcome", &Value::String("success".into()));
+        assert_present(span, "tool.duration_ms");
+        assert_attr(span, "worktree.lane", &Value::String("lane-otel".into()));
+        assert_attr(
+            span,
+            "inference.profile",
+            &Value::String("iOS_ai_local".into()),
+        );
+    }
+
+    fn assert_attr(span: &SpanData, key: &str, expected: &Value) {
+        let actual = span
+            .attributes
+            .iter()
+            .find(|attr| attr.key.as_str() == key)
+            .map(|attr| &attr.value)
+            .unwrap_or_else(|| panic!("missing span attribute '{key}'"));
+        assert_eq!(actual, expected, "unexpected value for attribute '{key}'");
+    }
+
+    fn assert_present(span: &SpanData, key: &str) {
+        assert!(
+            span.attributes.iter().any(|attr| attr.key.as_str() == key),
+            "missing span attribute '{key}'"
+        );
     }
 }

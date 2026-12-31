@@ -1,0 +1,10 @@
+[package]
+name = "s20_tool_refactor"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Typed tool descriptors, risk tiers, and execution context for learn-claude-code-rs-openai-local."
+
+[dependencies]
+s20_tool_refactor_macros = { path = "../s20_tool_refactor_macros" }
+serde = { workspace = true, features = ["derive"] }

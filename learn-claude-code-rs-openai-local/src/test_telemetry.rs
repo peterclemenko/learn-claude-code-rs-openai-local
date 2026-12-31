@@ -53,7 +53,16 @@ where
     let telemetry = test_telemetry();
     let span = test_span(name);
     let started = Instant::now();
-    let result = tokio::spawn(test.instrument(span.clone())).await;
+    let handle = tokio::spawn(test.instrument(span.clone()));
+    let abort_handle = handle.abort_handle();
+    let result = match tokio::time::timeout(std::time::Duration::from_secs(3), handle).await {
+        Ok(join_res) => join_res,
+        Err(_) => {
+            abort_handle.abort();
+            record_test_result(telemetry, &span, name, started.elapsed(), false);
+            panic!("OTel test '{name}' timed out after 3s");
+        }
+    };
 
     record_test_result(telemetry, &span, name, started.elapsed(), result.is_ok());
     match result {

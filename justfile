@@ -48,7 +48,24 @@ test-toon:
 
 # Verify OpenTelemetry instrumentation
 test-otel:
-    RUST_TEST_THREADS=1 nix develop --command cargo test --workspace otel -- --nocapture
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace otel -- --nocapture
+
+# Run offline s21 evaluation suites and test harness
+eval-test:
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace eval:: -- --nocapture
+
+# Run live-endpoint s21 evaluation suites (ignored in offline runs)
+eval-live:
+    RUST_TEST_THREADS=1 nix develop --command cargo test --workspace eval:: -- --ignored --nocapture
+
+# Verify pre-temporal graph, transport, s20 shell, Grafeo, and 8192-token phone-budget seams offline
+verify-pre-temporal:
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --test pre_temporal_verification -- --nocapture
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace graph:: -- --nocapture
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace inference::tests -- --nocapture
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace tools::s20_tests -- --nocapture
+    RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace tools::shell_ -- --nocapture
+    just test-otel
 
 # Run broker-free agent-team tests (naive, mock A2A, config, hooks, permissions, and bounded TOON).
 test-teams:

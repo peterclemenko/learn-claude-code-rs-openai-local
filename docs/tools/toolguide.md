@@ -5,6 +5,7 @@ This directory documents every agent tool implemented under `learn-claude-code-r
 ## Shell and files
 
 - [bash](./bash.md)
+- [shell_exec](./shell_exec.md)
 - [read_file](./read_file.md)
 - [write_file](./write_file.md)
 - [edit_file](./edit_file.md)
