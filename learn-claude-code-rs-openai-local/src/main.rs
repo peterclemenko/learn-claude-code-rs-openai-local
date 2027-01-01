@@ -132,7 +132,7 @@ async fn run() -> Result<()> {
         config.telemetry.enabled,
         &config.telemetry.service_name,
         &config.telemetry.otlp_endpoint,
-        args.acp,
+        !args.acp || args.verbose,
         args.verbose,
     )?;
     let todo_state = Arc::new(Mutex::new(TodoState::default()));

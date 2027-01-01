@@ -32,3 +32,18 @@ block_builder:
 
 backend_scheduler:
   local_work_path: ${OTEL_RUN_DIR}/tempo/backend-scheduler
+
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+  storage:
+    path: ${OTEL_RUN_DIR}/tempo/generator/wal
+    remote_write:
+      - url: http://127.0.0.1:9090/api/v1/write
+        send_exemplars: true
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics, local-blocks]

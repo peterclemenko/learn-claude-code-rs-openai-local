@@ -2,7 +2,7 @@
   "title": "learn-claude-code-rs-openai-local — Agent Harness Debug",
   "uid": "agent-harness-debug",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": true,
   "tags": ["otel", "agent", "s21", "graph", "tempo", "loki", "prometheus"],
   "time": {
@@ -20,60 +20,60 @@
         {
           "refId": "A",
           "queryType": "traceqlSearch",
-          "query": "{ span.graph.id != \"\" || span.graph.run_id != \"\" || span.probe.name != \"\" }"
+          "query": "{ span.graph.id != \"\" || span.graph.run_id != \"\" || span.probe.name != \"\" || name = \"agent.run_turns\" }"
         }
       ],
-      "description": "Searchable trace waterfall for graph.id, graph.run_id, and OTel E2E probes."
+      "description": "Searchable trace waterfall for agent.run_turns, graph.id, graph.run_id, and OTel E2E probes."
     },
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Graph Runs & Stale-Epoch Drops",
+      "title": "Graph Runs & Stale-Epoch Drops (Rate)",
       "datasource": { "type": "tempo", "uid": "tempo" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "targets": [
         {
           "refId": "A",
           "queryType": "traceql",
-          "query": "{ span.graph.run_id != \"\" }"
+          "query": "{ span.graph.run_id != \"\" } | rate()"
         },
         {
           "refId": "B",
           "queryType": "traceql",
-          "query": "{ span.transport.outcome = \"stale_epoch\" }"
+          "query": "{ span.transport.outcome = \"stale_epoch\" } | rate()"
         }
       ],
-      "description": "Tracks active/failed graph.run_id executions and transport.outcome=\"stale_epoch\" drops."
+      "description": "Tracks active/failed graph.run_id span rate and transport.outcome=\"stale_epoch\" drops."
     },
     {
       "id": 3,
       "type": "timeseries",
-      "title": "shell_exec Latency & Denials (bash / nu / posh)",
+      "title": "shell_exec Rate by Shell Kind (bash / nu / posh)",
       "datasource": { "type": "tempo", "uid": "tempo" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "targets": [
         {
           "refId": "A",
           "queryType": "traceql",
-          "query": "{ span.tool.name = \"shell_exec\" } | by(span.shell.kind)"
+          "query": "{ span.tool.name = \"shell_exec\" } | rate() by(span.shell.kind)"
         }
       ],
-      "description": "Tracks shell_exec duration by shell.kind (bash, nu, posh), timeout kills, and PermissionManager denials."
+      "description": "Tracks shell_exec rate by shell.kind (bash, nu, posh)."
     },
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Inference Profile Errors & Context-Window Clamping",
+      "title": "Inference Profile Span Rate",
       "datasource": { "type": "tempo", "uid": "tempo" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "targets": [
         {
           "refId": "A",
           "queryType": "traceql",
-          "query": "{ span.inference.profile != \"\" }"
+          "query": "{ span.inference.profile != \"\" } | rate() by(span.inference.profile)"
         }
       ],
-      "description": "Tracks inference.profile (iOS_local_llm_server vs iOS_ai_local), HTTP 429/Retry-After spikes, connect errors, and context_window_tokens clamping."
+      "description": "Tracks inference.profile span rate across local profiles."
     },
     {
       "id": 5,
@@ -84,7 +84,7 @@
       "targets": [
         {
           "refId": "A",
-          "queryType": "traceql",
+          "queryType": "traceqlSearch",
           "query": "{ span.benchmark.suite != \"\" }"
         }
       ],
@@ -103,6 +103,46 @@
         }
       ],
       "description": "Structured OTLP logs correlated by service.name and trace_id."
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Agent Turns & Tool Calls (Prometheus)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(agent_turns_total[5m])) by (outcome)",
+          "legendFormat": "turns ({{outcome}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(agent_tool_calls_total[5m])) by (tool_name, outcome)",
+          "legendFormat": "tool {{tool_name}} ({{outcome}})"
+        }
+      ],
+      "description": "OTLP counters for agent turns and tool dispatches."
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Token Usage & Edge Errors (Prometheus)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(agent_tokens_total[5m])) by (kind)",
+          "legendFormat": "tokens ({{kind}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(swarm_node_edge_errors_total[5m]))",
+          "legendFormat": "swarm edge errors"
+        }
+      ],
+      "description": "OTLP token usage (prompt/completion) and ACP swarm edge errors."
     }
   ]
 }

@@ -13,12 +13,12 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/traces, otlp_http/lab]
+      exporters: [file/traces, otlp_grpc/tempo, otlp_grpc/vector, otlp_http/lab]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/metrics, otlp_http/lab]
+      exporters: [file/metrics, otlp_http/prometheus, otlp_grpc/vector, otlp_http/lab]
     logs:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/logs, otlp_http/lab]
+      exporters: [file/logs, otlp_http/loki, otlp_grpc/vector, otlp_http/lab]

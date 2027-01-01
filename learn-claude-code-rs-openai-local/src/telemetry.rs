@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use opentelemetry::{
     KeyValue, global,
     logs::{AnyValue, LogRecord as _, Logger, LoggerProvider as _, Severity},
-    trace::TracerProvider as _,
+    trace::{TraceContextExt as _, TracerProvider as _},
 };
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{
@@ -14,6 +14,7 @@ use opentelemetry_sdk::{
     trace::SdkTracerProvider,
 };
 use tracing::{Event, Subscriber, info, info_span, instrument};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::{
     Layer,
     layer::{Context as LayerContext, SubscriberExt},
@@ -216,6 +217,27 @@ impl<S: Subscriber> Layer<S> for OtelLogLayer {
             tracing::Level::TRACE => Severity::Trace,
         };
         let mut record = self.logger.create_log_record();
+        let span_cx = tracing::Span::current().context();
+        let span_ref = span_cx.span();
+        let span_context = span_ref.span_context();
+        if span_context.is_valid() {
+            record.set_trace_context(
+                span_context.trace_id(),
+                span_context.span_id(),
+                Some(span_context.trace_flags()),
+            );
+        } else {
+            let current_cx = opentelemetry::Context::current();
+            let current_span = current_cx.span();
+            let current_sc = current_span.span_context();
+            if current_sc.is_valid() {
+                record.set_trace_context(
+                    current_sc.trace_id(),
+                    current_sc.span_id(),
+                    Some(current_sc.trace_flags()),
+                );
+            }
+        }
         record.set_severity_number(severity);
         record.set_severity_text(meta.level().as_str());
         record.set_target(meta.target().to_owned());
@@ -378,6 +400,38 @@ pub fn record_probe_span(probe_name: &str) {
     counter.add(1, &[KeyValue::new("probe.name", probe_name.to_owned())]);
 }
 
+/// Records OpenTelemetry counters for an agent turn and its reported token usage.
+pub fn record_turn_metrics(prompt_tokens: u32, completion_tokens: u32, outcome: &str) {
+    let meter = global::meter("learn-claude-code-rs-openai-local");
+    let turns = meter.u64_counter("agent.turns").build();
+    turns.add(1, &[KeyValue::new("outcome", outcome.to_owned())]);
+    if prompt_tokens > 0 || completion_tokens > 0 {
+        let tokens = meter.u64_counter("agent.tokens").build();
+        if prompt_tokens > 0 {
+            tokens.add(u64::from(prompt_tokens), &[KeyValue::new("kind", "prompt")]);
+        }
+        if completion_tokens > 0 {
+            tokens.add(
+                u64::from(completion_tokens),
+                &[KeyValue::new("kind", "completion")],
+            );
+        }
+    }
+}
+
+/// Records an OpenTelemetry counter for a dispatched tool invocation.
+pub fn record_tool_call_metric(tool_name: &str, outcome: &str) {
+    let meter = global::meter("learn-claude-code-rs-openai-local");
+    let calls = meter.u64_counter("agent.tool_calls").build();
+    calls.add(
+        1,
+        &[
+            KeyValue::new("tool_name", tool_name.to_owned()),
+            KeyValue::new("outcome", outcome.to_owned()),
+        ],
+    );
+}
+
 fn telemetry_enabled(config_enabled: bool) -> Result<bool> {
     match std::env::var("OTEL_SDK_DISABLED") {
         Ok(value) => resolve_telemetry_enabled(config_enabled, Some(&value)),
@@ -398,10 +452,34 @@ fn resolve_telemetry_enabled(
 
 fn parse_otel_sdk_disabled(value: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Ok(false),
-        "0" | "false" | "no" => Ok(true),
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
         _ => anyhow::bail!(
             "OTEL_SDK_DISABLED must be one of 1/0, true/false, or yes/no; got '{value}'"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_otel_sdk_disabled, resolve_telemetry_enabled};
+
+    #[test]
+    fn otel_sdk_disabled_parses_standard_boolean_values() {
+        assert!(parse_otel_sdk_disabled("true").unwrap());
+        assert!(parse_otel_sdk_disabled("1").unwrap());
+        assert!(parse_otel_sdk_disabled("YES").unwrap());
+        assert!(!parse_otel_sdk_disabled("false").unwrap());
+        assert!(!parse_otel_sdk_disabled("0").unwrap());
+        assert!(!parse_otel_sdk_disabled("no").unwrap());
+        assert!(parse_otel_sdk_disabled("maybe").is_err());
+    }
+
+    #[test]
+    fn otel_sdk_disabled_overrides_config_without_double_negation() {
+        assert!(!resolve_telemetry_enabled(true, Some("true")).unwrap());
+        assert!(resolve_telemetry_enabled(false, Some("false")).unwrap());
+        assert!(resolve_telemetry_enabled(true, None).unwrap());
+        assert!(!resolve_telemetry_enabled(false, None).unwrap());
     }
 }

@@ -1,0 +1,52 @@
+# OpenTelemetry Collector configuration for standalone ephemeral E2E tests
+# (`just test-otel-e2e`) where Tempo, Loki, Prometheus, and Vector are not running.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  batch:
+    send_batch_size: 256
+    timeout: 200ms
+
+exporters:
+  file/traces:
+    path: ${env:OTEL_RUN_DIR}/traces.jsonl
+    format: json
+
+  file/metrics:
+    path: ${env:OTEL_RUN_DIR}/metrics.jsonl
+    format: json
+
+  file/logs:
+    path: ${env:OTEL_RUN_DIR}/logs.jsonl
+    format: json
+
+service:
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+      output_paths:
+        - ${env:OTEL_RUN_DIR}/collector.log
+      error_output_paths:
+        - ${env:OTEL_RUN_DIR}/collector.log
+
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/metrics]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/logs]

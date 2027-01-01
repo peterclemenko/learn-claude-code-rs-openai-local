@@ -276,7 +276,10 @@ impl ToolRegistry {
 
     pub async fn dispatch_with_metrics(&self, name: &str, payload: &str) -> Result<ToolExecution> {
         let context = self.context_snapshot();
-        self.dispatch_with_context(name, payload, &context).await
+        let result = self.dispatch_with_context(name, payload, &context).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        crate::telemetry::record_tool_call_metric(name, outcome);
+        result
     }
 
     pub async fn dispatch_with_context(

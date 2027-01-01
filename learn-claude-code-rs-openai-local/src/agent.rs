@@ -1013,13 +1013,21 @@ impl Agent {
                     context_utilization_pct = ?metrics.context_utilization_pct,
                     "Model token usage"
                 );
+                crate::telemetry::record_turn_metrics(
+                    metrics.prompt_tokens,
+                    metrics.completion_tokens,
+                    "ok",
+                );
             }
-            None => warn!(
-                model = %self.config.model,
-                context_window_provider = self.context_window_provider.provider_name(),
-                context_window_tokens = ?context_window_tokens,
-                "Backend did not report model token usage"
-            ),
+            None => {
+                warn!(
+                    model = %self.config.model,
+                    context_window_provider = self.context_window_provider.provider_name(),
+                    context_window_tokens = ?context_window_tokens,
+                    "Backend did not report model token usage"
+                );
+                crate::telemetry::record_turn_metrics(0, 0, "ok");
+            }
         }
         let response_message = response
             .choices

@@ -74,6 +74,11 @@ async fn otel_collector_e2e_exports_run_artifacts() -> Result<()> {
         "expected exported OTLP log event in {}",
         logs_path.display()
     );
+    assert!(
+        logs_content.contains("\"traceId\""),
+        "expected traceId on exported OTLP log event for trace-to-log correlation in {}",
+        logs_path.display()
+    );
 
     let metrics_path = run_dir.join("metrics.jsonl");
     let mut metrics_content = String::new();

@@ -6,7 +6,7 @@ processes:
       bash -lc '
       unset OTEL_EXPORTER_OTLP_ENDPOINT &&
       export OTEL_SDK_DISABLED=true &&
-      mkdir -p "${OTEL_RUN_DIR}/tempo/wal" "${OTEL_RUN_DIR}/tempo/blocks" "${OTEL_RUN_DIR}/tempo/live-store/shutdown-marker" "${OTEL_RUN_DIR}/tempo/live-store/traces" "${OTEL_RUN_DIR}/tempo/block-builder/traces" "${OTEL_RUN_DIR}/tempo/backend-scheduler" &&
+      mkdir -p "${OTEL_RUN_DIR}/tempo/wal" "${OTEL_RUN_DIR}/tempo/blocks" "${OTEL_RUN_DIR}/tempo/live-store/shutdown-marker" "${OTEL_RUN_DIR}/tempo/live-store/traces" "${OTEL_RUN_DIR}/tempo/block-builder/traces" "${OTEL_RUN_DIR}/tempo/backend-scheduler" "${OTEL_RUN_DIR}/tempo/generator/wal" "${OTEL_RUN_DIR}/tempo/generator/traces" &&
       exec tempo -config.file=ops/otel/tempo.yaml -config.expand-env=true >"${OTEL_RUN_DIR}/tempo.log" 2>&1
       '
     availability:

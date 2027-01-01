@@ -265,7 +265,7 @@ test-otel-e2e:
     export OTEL_RUN_DIR="$run_dir"
     export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4317"
     export OTEL_SDK_DISABLED="false"
-    col_args=(--config config/otel-test.yaml)
+    col_args=(--config config/otel-e2e.yaml)
     if [ -n "${OTEL_LAB_ENDPOINT:-}" ]; then
       col_args+=(--config config/otel-lab.yaml)
     fi
@@ -517,7 +517,7 @@ test-otel-fullstack-reset:
 
     # 2. Reset run state cleanly
     rm -rf "$OTEL_RUN_DIR" "$run_root/.grafana-data"
-    mkdir -p "$OTEL_RUN_DIR"/{tempo/wal,tempo/blocks,tempo/live-store/shutdown-marker,tempo/live-store/traces,tempo/block-builder/traces,tempo/backend-scheduler,loki/chunks,loki/rules,prometheus,vector,grafana/logs,grafana/plugins,pids}
+    mkdir -p "$OTEL_RUN_DIR"/{tempo/wal,tempo/blocks,tempo/live-store/shutdown-marker,tempo/live-store/traces,tempo/block-builder/traces,tempo/backend-scheduler,tempo/generator/wal,tempo/generator/traces,loki/chunks,loki/rules,prometheus,vector,grafana/logs,grafana/plugins,pids}
     mkdir -p "$run_root/.grafana-data"
 
     start_bg() {

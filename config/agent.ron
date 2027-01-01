@@ -28,6 +28,6 @@ AgentRonConfig(
     telemetry: TelemetryConfig(
         enabled: false,
         service_name: "learn-claude-code-rs-openai-local",
-        otlp_endpoint: "http://localhost:4317",
+        otlp_endpoint: "http://127.0.0.1:4317",
     ),
 )
