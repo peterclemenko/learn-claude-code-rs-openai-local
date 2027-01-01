@@ -1,15 +1,90 @@
 version: "0.5"
 
 processes:
+  tempo:
+    command: >-
+      bash -lc '
+      unset OTEL_EXPORTER_OTLP_ENDPOINT &&
+      export OTEL_SDK_DISABLED=true &&
+      mkdir -p "${OTEL_RUN_DIR}/tempo/wal" "${OTEL_RUN_DIR}/tempo/blocks" &&
+      exec tempo -config.file=ops/otel/tempo.yaml -config.expand-env=true >"${OTEL_RUN_DIR}/tempo.log" 2>&1
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: 3200
+        path: /ready
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 30
+
+  loki:
+    command: >-
+      bash -lc '
+      unset OTEL_EXPORTER_OTLP_ENDPOINT &&
+      export OTEL_SDK_DISABLED=true &&
+      mkdir -p "${OTEL_RUN_DIR}/loki/chunks" "${OTEL_RUN_DIR}/loki/rules" &&
+      exec loki -config.file=ops/otel/loki.yaml -config.expand-env=true >"${OTEL_RUN_DIR}/loki.log" 2>&1
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: 3100
+        path: /ready
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 30
+
+  prometheus:
+    command: >-
+      bash -lc '
+      unset OTEL_EXPORTER_OTLP_ENDPOINT &&
+      export OTEL_SDK_DISABLED=true &&
+      mkdir -p "${OTEL_RUN_DIR}/prometheus" &&
+      exec prometheus --config.file=ops/otel/prometheus.yaml --storage.tsdb.path="${OTEL_RUN_DIR}/prometheus" --web.listen-address=127.0.0.1:9090 --web.enable-otlp-receiver --web.enable-remote-write-receiver >"${OTEL_RUN_DIR}/prometheus.log" 2>&1
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: 9090
+        path: /-/ready
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 30
+
+  vector:
+    command: >-
+      bash -lc '
+      unset OTEL_EXPORTER_OTLP_ENDPOINT &&
+      export OTEL_SDK_DISABLED=true &&
+      mkdir -p "${OTEL_RUN_DIR}/vector" &&
+      exec vector --config-yaml ops/otel/vector.yaml >"${OTEL_RUN_DIR}/vector.log" 2>&1
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+
   otel-collector:
     command: >-
       bash -lc '
       mkdir -p "${OTEL_RUN_DIR}" &&
-      args=(--config config/otel-test.yaml);
-      if [ -n "${OTEL_LAB_ENDPOINT:-}" ]; then
-        args+=(--config config/otel-lab.yaml);
-      fi;
-      exec otelcol-contrib "${args[@]}"
+      if [ -n "$${OTEL_LAB_ENDPOINT:-}" ]; then
+        exec otelcol-contrib --config config/otel-test.yaml --config config/otel-lab.yaml >"${OTEL_RUN_DIR}/collector-stdout.log" 2>"${OTEL_RUN_DIR}/collector-stderr.log";
+      else
+        exec otelcol-contrib --config config/otel-test.yaml >"${OTEL_RUN_DIR}/collector-stdout.log" 2>"${OTEL_RUN_DIR}/collector-stderr.log";
+      fi
       '
     availability:
       restart: on_failure
@@ -22,4 +97,39 @@ processes:
       initial_delay_seconds: 1
       period_seconds: 1
       timeout_seconds: 2
-      failure_threshold: 10
+      failure_threshold: 15
+
+  grafana:
+    command: >-
+      bash -lc '
+      unset OTEL_EXPORTER_OTLP_ENDPOINT &&
+      export OTEL_SDK_DISABLED=true &&
+      grafana_data="$(pwd)/${OTEL_RUN_ROOT:-.otel-runs}/.grafana-data" &&
+      mkdir -p "$grafana_data" "${OTEL_RUN_DIR}/grafana/logs" "${OTEL_RUN_DIR}/grafana/plugins" &&
+      grafana_home="$(dirname "$(dirname "$(command -v grafana)")")/share/grafana" &&
+      export OTEL_GRAFANA_DASHBOARDS_DIR="$(pwd)/ops/otel/grafana/dashboards" &&
+      export GF_PATHS_DATA="$grafana_data" &&
+      export GF_PATHS_LOGS="${OTEL_RUN_DIR}/grafana/logs" &&
+      export GF_PATHS_PLUGINS="${OTEL_RUN_DIR}/grafana/plugins" &&
+      export GF_PATHS_PROVISIONING="$(pwd)/ops/otel/grafana/provisioning" &&
+      export GF_DATABASE_WAL="true" &&
+      export GF_SERVER_HTTP_ADDR="127.0.0.1" &&
+      export GF_SERVER_HTTP_PORT="3000" &&
+      export GF_AUTH_ANONYMOUS_ENABLED="true" &&
+      export GF_AUTH_ANONYMOUS_ORG_ROLE="Admin" &&
+      export GF_AUTH_DISABLE_LOGIN_FORM="true" &&
+      export GF_ANALYTICS_REPORTING_ENABLED="false" &&
+      exec grafana server --homepath "$grafana_home" >"${OTEL_RUN_DIR}/grafana.log" 2>&1
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: 3000
+        path: /api/health
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 25

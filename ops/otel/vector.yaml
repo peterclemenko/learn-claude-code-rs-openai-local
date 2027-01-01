@@ -1,0 +1,60 @@
+# Vector configuration for OTel trace/log/metric ingest and run-scoped JSONL evidence capture.
+# Validate with:
+#   OTEL_RUN_DIR=.otel-runs/validate vector validate --no-environment ops/otel/vector.yaml
+
+data_dir: "${OTEL_RUN_DIR}/vector"
+
+sources:
+  otel_ingest:
+    type: opentelemetry
+    grpc:
+      address: "127.0.0.1:4319"
+    http:
+      address: "127.0.0.1:4320"
+      headers: []
+      keepalive:
+        max_connection_age_secs: 60
+
+  collector_logs:
+    type: file
+    include:
+      - "${OTEL_RUN_DIR}/collector.log"
+    read_from: beginning
+
+transforms:
+  parse_collector_logs:
+    type: remap
+    inputs:
+      - collector_logs
+    source: |
+      parsed, err = parse_json(.message)
+      if err == null && is_object(parsed) {
+        ., _ = merge(., parsed)
+      }
+      .pipeline = "vector-collector-logs"
+
+sinks:
+  vector_traces_file:
+    type: file
+    inputs:
+      - otel_ingest.traces
+    path: "${OTEL_RUN_DIR}/vector-traces.jsonl"
+    encoding:
+      codec: json
+
+  vector_logs_file:
+    type: file
+    inputs:
+      - otel_ingest.logs
+      - parse_collector_logs
+    path: "${OTEL_RUN_DIR}/vector-logs.jsonl"
+    encoding:
+      codec: json
+
+  vector_metrics_file:
+    type: file
+    inputs:
+      - otel_ingest.metrics
+    path: "${OTEL_RUN_DIR}/vector-metrics.jsonl"
+    encoding:
+      codec: json

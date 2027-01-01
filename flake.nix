@@ -26,11 +26,12 @@
       perSystem = { pkgs, ... }: {
         checks.otel-config-valid = pkgs.runCommand "check-otel-test-config"
           {
-            nativeBuildInputs = [ pkgs.opentelemetry-collector-contrib ];
+            nativeBuildInputs = [ pkgs.opentelemetry-collector-contrib pkgs.vector ];
           } ''
           export OTEL_RUN_DIR="$TMPDIR/otel-run"
           mkdir -p "$OTEL_RUN_DIR"
           otelcol-contrib validate --config ${./config/otel-test.yaml}
+          vector validate --no-environment ${./ops/otel/vector.yaml}
           touch "$out"
         '';
       };

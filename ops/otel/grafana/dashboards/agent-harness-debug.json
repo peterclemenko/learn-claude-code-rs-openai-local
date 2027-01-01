@@ -1,0 +1,108 @@
+{
+  "title": "learn-claude-code-rs-openai-local — Agent Harness Debug",
+  "uid": "agent-harness-debug",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": ["otel", "agent", "s21", "graph", "tempo", "loki", "prometheus"],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "traces",
+      "title": "Recent Agent & Graph Traces (Tempo)",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceqlSearch",
+          "query": "{ span.graph.id != \"\" || span.graph.run_id != \"\" || span.probe.name != \"\" }"
+        }
+      ],
+      "description": "Searchable trace waterfall for graph.id, graph.run_id, and OTel E2E probes."
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Graph Runs & Stale-Epoch Drops",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.graph.run_id != \"\" }"
+        },
+        {
+          "refId": "B",
+          "queryType": "traceql",
+          "query": "{ span.transport.outcome = \"stale_epoch\" }"
+        }
+      ],
+      "description": "Tracks active/failed graph.run_id executions and transport.outcome=\"stale_epoch\" drops."
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "shell_exec Latency & Denials (bash / nu / posh)",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.tool.name = \"shell_exec\" } | by(span.shell.kind)"
+        }
+      ],
+      "description": "Tracks shell_exec duration by shell.kind (bash, nu, posh), timeout kills, and PermissionManager denials."
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Inference Profile Errors & Context-Window Clamping",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.inference.profile != \"\" }"
+        }
+      ],
+      "description": "Tracks inference.profile (iOS_local_llm_server vs iOS_ai_local), HTTP 429/Retry-After spikes, connect errors, and context_window_tokens clamping."
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "s21 Benchmark Correlation (swe_bench / swe_bench_pro / swe_eval)",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.benchmark.suite != \"\" }"
+        }
+      ],
+      "description": "Correlates benchmark.suite, benchmark.instance_id, and benchmark.outcome directly to trace_id."
+    },
+    {
+      "id": 6,
+      "type": "logs",
+      "title": "Correlated Agent Logs (Loki)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"learn-claude-code.*\"}"
+        }
+      ],
+      "description": "Structured OTLP logs correlated by service.name and trace_id."
+    }
+  ]
+}

@@ -50,7 +50,7 @@ test-toon:
 test-otel:
     RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace otel -- --nocapture
 
-# Start the Nix-managed OTel collector + JSONL artifact sink via process-compose
+# Start the Nix-managed OTel collector, Tempo, Loki, Prometheus, and Grafana via process-compose
 otel-up:
     #!/usr/bin/env bash
     set -Eeuo pipefail
@@ -61,35 +61,43 @@ otel-up:
       mkdir -p "$run_dir"
       ln -sfn "$run_id" "$run_root/latest"
       export OTEL_RUN_DIR="$(cd "$run_dir" && pwd)"
-      echo "Starting OTel collector (OTEL_RUN_DIR=$OTEL_RUN_DIR)..."
+      echo "Starting OTel observability stack (OTEL_RUN_DIR=$OTEL_RUN_DIR)..."
       nohup process-compose -f ops/otel/process-compose.yaml --tui=false -p 8091 up > "$OTEL_RUN_DIR/process-compose.log" 2>&1 &
-      echo $! > "$run_root/.process-compose.pid"
-      for _ in $(seq 1 30); do
-        if (echo > /dev/tcp/127.0.0.1/4317) 2>/dev/null; then
-          echo "OTel collector ready on 127.0.0.1:4317 (gRPC) and 127.0.0.1:4318 (HTTP)"
+      pc_pid=$!
+      echo "$pc_pid" > "$run_root/.process-compose.pid"
+      for _ in $(seq 1 120); do
+        if ! kill -0 "$pc_pid" 2>/dev/null; then
+          echo "error: process-compose exited early; log follows:" >&2
+          cat "$OTEL_RUN_DIR/process-compose.log" >&2
+          exit 1
+        fi
+        if (echo > /dev/tcp/127.0.0.1/4317) 2>/dev/null && (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null; then
+          echo "OTel collector ready: 127.0.0.1:4317 (gRPC), 127.0.0.1:4318 (HTTP)"
+          echo "Grafana dashboard ready: http://127.0.0.1:3000/d/agent-harness-debug"
           exit 0
         fi
-        sleep 0.2
+        sleep 0.5
       done
-      echo "error: OTel collector did not become ready; check $OTEL_RUN_DIR/process-compose.log" >&2
+      echo "error: OTel stack did not become ready; check $OTEL_RUN_DIR/process-compose.log" >&2
       exit 1
     '
 
-# Stop the Nix-managed OTel collector
+# Stop the Nix-managed OTel collector and observability stack
 otel-down:
     #!/usr/bin/env bash
     set -Eeuo pipefail
     nix develop --command bash -Eeuo pipefail -c '
       run_root="${OTEL_RUN_ROOT:-.otel-runs}"
+      process-compose -p 8091 down >/dev/null 2>&1 || true
       if [ -f "$run_root/.process-compose.pid" ]; then
         pid=$(cat "$run_root/.process-compose.pid")
-        process-compose -p 8091 down >/dev/null 2>&1 || true
         kill "$pid" 2>/dev/null || true
         rm -f "$run_root/.process-compose.pid"
-        echo "Stopped OTel collector."
-      else
-        echo "No active OTel collector PID file found under $run_root."
       fi
+      for bin in otelcol-contrib vector tempo loki prometheus grafana; do
+        pkill -x "$bin" 2>/dev/null || true
+      done
+      echo "Stopped OTel observability stack."
     '
 
 # Tail exported OTel trace spans from the latest run using jq
@@ -148,6 +156,16 @@ otel-summary run_dir=".otel-runs/latest":
         jq -c "[.resourceLogs[]?.scopeLogs[]?.logRecords[]?.severityText // \"UNSET\"] | group_by(.) | map({severity: .[0], count: length}) | .[]" "$dir/logs.jsonl"
       fi
     '
+
+# Open or print the local Grafana Agent Harness Debug dashboard URL
+otel-dash:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    url="http://127.0.0.1:3000/d/agent-harness-debug"
+    echo "Grafana Agent Harness Debug: $url"
+    if command -v xdg-open >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      xdg-open "$url" >/dev/null 2>&1 &
+    fi
 
 # Launch OTel Desktop Viewer (or SSH port-forward to a lab Grafana stack when OTEL_LAB_SSH_HOST is set)
 otel-viewer:
@@ -360,3 +378,77 @@ test-local:
 
 # Complete local CI verification
 ci: fmt-check lint test
+
+test-otel-fullstack-reset:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      export OTEL_RUN_DIR="$(pwd)/.otel-runs/manual"
+
+      # 1. Hard-kill any prior manual stack and orphaned OTel binaries
+      for pidfile in "$OTEL_RUN_DIR"/pids/*.pid; do
+        [ -e "$pidfile" ] || continue
+        pid="$(cat "$pidfile")"
+        kill -TERM "$pid" 2>/dev/null || true
+      done
+      for bin in tempo loki prometheus vector otelcol-contrib grafana; do
+        pkill -TERM -x "$bin" 2>/dev/null || true
+      done
+      sleep 1
+      for pidfile in "$OTEL_RUN_DIR"/pids/*.pid; do
+        [ -e "$pidfile" ] || continue
+        pid="$(cat "$pidfile")"
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+      done
+      for bin in tempo loki prometheus vector otelcol-contrib grafana; do
+        pkill -KILL -x "$bin" 2>/dev/null || true
+      done
+      rm -f "$OTEL_RUN_DIR"/pids/*.pid
+
+      # 2. Reset run state cleanly
+      rm -rf "$OTEL_RUN_DIR" .otel-runs/.grafana-data
+      mkdir -p "$OTEL_RUN_DIR"/{tempo/wal,tempo/blocks,loki/chunks,loki/rules,prometheus,vector,grafana/logs,grafana/plugins,pids}
+      mkdir -p .otel-runs/.grafana-data
+
+      start_bg() {
+        local name="$1"
+        shift
+        setsid "$@" > "$OTEL_RUN_DIR/${name}.log" 2>&1 < /dev/null &
+        echo $! > "$OTEL_RUN_DIR/pids/${name}.pid"
+      }
+
+      unset OTEL_EXPORTER_OTLP_ENDPOINT
+      export OTEL_SDK_DISABLED=true
+
+      # 3. Start all 6 services detached
+      start_bg tempo           tempo -config.file=ops/otel/tempo.yaml -config.expand-env=true
+      start_bg loki            loki -config.file=ops/otel/loki.yaml -config.expand-env=true
+      start_bg prometheus      prometheus --config.file=ops/otel/prometheus.yaml --storage.tsdb.path="$OTEL_RUN_DIR/prometheus" --web.listen-address=127.0.0.1:9090 --web.enable-otlp-receiver --web.enable-remote-write-receiver
+      start_bg vector          vector --config-yaml ops/otel/vector.yaml
+      start_bg otelcol-contrib otelcol-contrib --config config/otel-test.yaml
+
+      grafana_home="$(dirname "$(dirname "$(command -v grafana)")")/share/grafana"
+      export OTEL_GRAFANA_DASHBOARDS_DIR="$(pwd)/ops/otel/grafana/dashboards"
+      export GF_PATHS_DATA="$(pwd)/.otel-runs/.grafana-data"
+      export GF_PATHS_LOGS="$OTEL_RUN_DIR/grafana/logs"
+      export GF_PATHS_PLUGINS="$OTEL_RUN_DIR/grafana/plugins"
+      export GF_PATHS_PROVISIONING="$(pwd)/ops/otel/grafana/provisioning"
+      export GF_DATABASE_WAL="true"
+      export GF_SERVER_HTTP_ADDR="127.0.0.1" GF_SERVER_HTTP_PORT="3000"
+      export GF_AUTH_ANONYMOUS_ENABLED="true" GF_AUTH_ANONYMOUS_ORG_ROLE="Admin" GF_AUTH_DISABLE_LOGIN_FORM="true"
+
+      start_bg grafana grafana server --homepath "$grafana_home"
+
+      # 4. Verify every service stayed alive
+      sleep 2
+      for pidfile in "$OTEL_RUN_DIR"/pids/*.pid; do
+        name="$(basename "$pidfile" .pid)"
+        pid="$(cat "$pidfile")"
+        if ! kill -0 "$pid" 2>/dev/null; then
+          echo "error: $name (pid $pid) exited; last 30 lines of $OTEL_RUN_DIR/${name}.log:" >&2
+          tail -n 30 "$OTEL_RUN_DIR/${name}.log" >&2 || true
+          exit 1
+        fi
+      done
+      echo "OTel stack started in $OTEL_RUN_DIR (PIDs in $OTEL_RUN_DIR/pids)"
+    '

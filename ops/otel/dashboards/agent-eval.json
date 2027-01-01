@@ -4,7 +4,12 @@
   "schemaVersion": 39,
   "version": 1,
   "editable": true,
-  "tags": ["otel", "agent", "s21", "graph"],
+  "tags": [
+    "otel",
+    "agent",
+    "s21",
+    "graph"
+  ],
   "time": {
     "from": "now-1h",
     "to": "now"
@@ -14,7 +19,12 @@
       "id": 1,
       "type": "timeseries",
       "title": "Graph Runs & Stale-Epoch Drops",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
       "targets": [
         {
           "refId": "A",
@@ -33,7 +43,12 @@
       "id": 2,
       "type": "timeseries",
       "title": "shell_exec Latency & Denials by shell.kind",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
       "targets": [
         {
           "refId": "A",
@@ -47,7 +62,12 @@
       "id": 3,
       "type": "timeseries",
       "title": "Inference Profile Errors & Context-Window Clamping",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
       "targets": [
         {
           "refId": "A",
@@ -61,7 +81,12 @@
       "id": 4,
       "type": "table",
       "title": "s21 Benchmark Outcomes (swe_bench / swe_bench_pro)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
       "targets": [
         {
           "refId": "A",

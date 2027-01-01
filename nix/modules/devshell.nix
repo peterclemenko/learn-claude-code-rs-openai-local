@@ -35,6 +35,11 @@
           process-compose
           opentelemetry-collector-contrib
           otel-desktop-viewer
+          grafana
+          tempo
+          grafana-loki
+          prometheus
+          vector
         ];
 
         shellHook = ''

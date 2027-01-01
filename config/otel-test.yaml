@@ -1,4 +1,5 @@
-# OpenTelemetry Collector configuration for Nix-managed local testing and evidence capture.
+# OpenTelemetry Collector configuration for Nix-managed local testing,
+# run-scoped JSONL evidence capture, and local Grafana/Tempo/Loki/Prometheus forwarding.
 # Validate with:
 #   OTEL_RUN_DIR=.otel-runs/validate otelcol-contrib validate --config config/otel-test.yaml
 
@@ -28,6 +29,26 @@ exporters:
     path: ${env:OTEL_RUN_DIR}/logs.jsonl
     format: json
 
+  otlp/tempo:
+    endpoint: 127.0.0.1:4327
+    tls:
+      insecure: true
+
+  otlphttp/loki:
+    endpoint: http://127.0.0.1:3100/otlp
+    tls:
+      insecure: true
+
+  otlphttp/prometheus:
+    endpoint: http://127.0.0.1:9090/api/v1/otlp
+    tls:
+      insecure: true
+
+  otlp/vector:
+    endpoint: 127.0.0.1:4319
+    tls:
+      insecure: true
+
 service:
   telemetry:
     logs:
@@ -42,12 +63,12 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/traces]
+      exporters: [file/traces, otlp/tempo, otlp/vector]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/metrics]
+      exporters: [file/metrics, otlphttp/prometheus, otlp/vector]
     logs:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/logs]
+      exporters: [file/logs, otlphttp/loki, otlp/vector]

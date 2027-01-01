@@ -1,0 +1,34 @@
+stream_over_http_enabled: true
+
+server:
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3200
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 9095
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 127.0.0.1:4327
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: ${OTEL_RUN_DIR}/tempo/wal
+    local:
+      path: ${OTEL_RUN_DIR}/tempo/blocks
+
+live_store:
+  shutdown_marker_dir: ${OTEL_RUN_DIR}/tempo/live-store/shutdown-marker
+  wal:
+    path: ${OTEL_RUN_DIR}/tempo/live-store/traces
+
+block_builder:
+  wal:
+    path: ${OTEL_RUN_DIR}/tempo/block-builder/traces
+
+backend_scheduler:
+  local_work_path: ${OTEL_RUN_DIR}/tempo/backend-scheduler
