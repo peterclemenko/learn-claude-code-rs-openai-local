@@ -5,7 +5,7 @@
 #     otelcol-contrib --config config/otel-test.yaml --config config/otel-lab.yaml
 
 exporters:
-  otlphttp/lab:
+  otlp_http/lab:
     endpoint: ${env:OTEL_LAB_ENDPOINT}
 
 service:
@@ -13,12 +13,12 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/traces, otlphttp/lab]
+      exporters: [file/traces, otlp_http/lab]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/metrics, otlphttp/lab]
+      exporters: [file/metrics, otlp_http/lab]
     logs:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/logs, otlphttp/lab]
+      exporters: [file/logs, otlp_http/lab]

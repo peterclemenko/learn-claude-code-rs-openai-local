@@ -29,22 +29,22 @@ exporters:
     path: ${env:OTEL_RUN_DIR}/logs.jsonl
     format: json
 
-  otlp/tempo:
+  otlp_grpc/tempo:
     endpoint: 127.0.0.1:4327
     tls:
       insecure: true
 
-  otlphttp/loki:
+  otlp_http/loki:
     endpoint: http://127.0.0.1:3100/otlp
     tls:
       insecure: true
 
-  otlphttp/prometheus:
+  otlp_http/prometheus:
     endpoint: http://127.0.0.1:9090/api/v1/otlp
     tls:
       insecure: true
 
-  otlp/vector:
+  otlp_grpc/vector:
     endpoint: 127.0.0.1:4319
     tls:
       insecure: true
@@ -63,12 +63,12 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/traces, otlp/tempo, otlp/vector]
+      exporters: [file/traces, otlp_grpc/tempo, otlp_grpc/vector]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/metrics, otlphttp/prometheus, otlp/vector]
+      exporters: [file/metrics, otlp_http/prometheus, otlp_grpc/vector]
     logs:
       receivers: [otlp]
       processors: [batch]
-      exporters: [file/logs, otlphttp/loki, otlp/vector]
+      exporters: [file/logs, otlp_http/loki, otlp_grpc/vector]

@@ -6,7 +6,7 @@ processes:
       bash -lc '
       unset OTEL_EXPORTER_OTLP_ENDPOINT &&
       export OTEL_SDK_DISABLED=true &&
-      mkdir -p "${OTEL_RUN_DIR}/tempo/wal" "${OTEL_RUN_DIR}/tempo/blocks" &&
+      mkdir -p "${OTEL_RUN_DIR}/tempo/wal" "${OTEL_RUN_DIR}/tempo/blocks" "${OTEL_RUN_DIR}/tempo/live-store/shutdown-marker" "${OTEL_RUN_DIR}/tempo/live-store/traces" "${OTEL_RUN_DIR}/tempo/block-builder/traces" "${OTEL_RUN_DIR}/tempo/backend-scheduler" &&
       exec tempo -config.file=ops/otel/tempo.yaml -config.expand-env=true >"${OTEL_RUN_DIR}/tempo.log" 2>&1
       '
     availability:
@@ -90,10 +90,8 @@ processes:
       restart: on_failure
       max_restarts: 3
     readiness_probe:
-      http_get:
-        host: 127.0.0.1
-        port: 4318
-        path: /v1/traces
+      exec:
+        command: "ss -ltn 'sport = :4318' | grep -q LISTEN"
       initial_delay_seconds: 1
       period_seconds: 1
       timeout_seconds: 2
