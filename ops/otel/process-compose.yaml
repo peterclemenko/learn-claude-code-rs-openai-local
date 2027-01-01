@@ -1,0 +1,25 @@
+version: "0.5"
+
+processes:
+  otel-collector:
+    command: >-
+      bash -lc '
+      mkdir -p "${OTEL_RUN_DIR}" &&
+      args=(--config config/otel-test.yaml);
+      if [ -n "${OTEL_LAB_ENDPOINT:-}" ]; then
+        args+=(--config config/otel-lab.yaml);
+      fi;
+      exec otelcol-contrib "${args[@]}"
+      '
+    availability:
+      restart: on_failure
+      max_restarts: 3
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: 4318
+        path: /v1/traces
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 10

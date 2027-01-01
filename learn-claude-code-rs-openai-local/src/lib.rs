@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Core library crate for `learn-claude-code-rs-openai-local`.
 //!
 //! Exposes agent runtime, configuration, TOON serialization, MCP routing,

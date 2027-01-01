@@ -50,6 +50,156 @@ test-toon:
 test-otel:
     RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace otel -- --nocapture
 
+# Start the Nix-managed OTel collector + JSONL artifact sink via process-compose
+otel-up:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      run_root="${OTEL_RUN_ROOT:-.otel-runs}"
+      run_id="${OTEL_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+      run_dir="$run_root/$run_id"
+      mkdir -p "$run_dir"
+      ln -sfn "$run_id" "$run_root/latest"
+      export OTEL_RUN_DIR="$(cd "$run_dir" && pwd)"
+      echo "Starting OTel collector (OTEL_RUN_DIR=$OTEL_RUN_DIR)..."
+      nohup process-compose -f ops/otel/process-compose.yaml --tui=false -p 8091 up > "$OTEL_RUN_DIR/process-compose.log" 2>&1 &
+      echo $! > "$run_root/.process-compose.pid"
+      for _ in $(seq 1 30); do
+        if (echo > /dev/tcp/127.0.0.1/4317) 2>/dev/null; then
+          echo "OTel collector ready on 127.0.0.1:4317 (gRPC) and 127.0.0.1:4318 (HTTP)"
+          exit 0
+        fi
+        sleep 0.2
+      done
+      echo "error: OTel collector did not become ready; check $OTEL_RUN_DIR/process-compose.log" >&2
+      exit 1
+    '
+
+# Stop the Nix-managed OTel collector
+otel-down:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      run_root="${OTEL_RUN_ROOT:-.otel-runs}"
+      if [ -f "$run_root/.process-compose.pid" ]; then
+        pid=$(cat "$run_root/.process-compose.pid")
+        process-compose -p 8091 down >/dev/null 2>&1 || true
+        kill "$pid" 2>/dev/null || true
+        rm -f "$run_root/.process-compose.pid"
+        echo "Stopped OTel collector."
+      else
+        echo "No active OTel collector PID file found under $run_root."
+      fi
+    '
+
+# Tail exported OTel trace spans from the latest run using jq
+otel-tail:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      run_root="${OTEL_RUN_ROOT:-.otel-runs}"
+      traces="$run_root/latest/traces.jsonl"
+      if [ ! -f "$traces" ]; then
+        echo "Waiting for $traces..."
+        until [ -f "$traces" ]; do sleep 0.5; done
+      fi
+      tail -n +1 -f "$traces" | jq -c ".resourceSpans[].scopeSpans[].spans[]? | {name, traceId, spanId, attributes: [.attributes[]? | {(.key): (.value.stringValue // .value.intValue // .value.boolValue)}]}"
+    '
+
+# Summarize exported OTel traces, metrics, and logs from the latest run
+otel-summary run_dir=".otel-runs/latest":
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      dir="{{run_dir}}"
+      for kind in traces metrics logs; do
+        f="$dir/$kind.jsonl"
+        if [ -f "$f" ]; then
+          echo "=== $f ($(wc -l < "$f") batches) ==="
+        else
+          echo "=== $f (missing) ==="
+        fi
+      done
+      if [ -f "$dir/traces.jsonl" ] && [ -s "$dir/traces.jsonl" ]; then
+        echo "--- Span counts ---"
+        jq -c "[.resourceSpans[]?.scopeSpans[]?.spans[]?.name] | group_by(.) | map({span: .[0], count: length}) | .[]" "$dir/traces.jsonl"
+        echo "--- Key attributes (graph / shell / inference / benchmark) ---"
+        jq -c "
+          [ .resourceSpans[]?.scopeSpans[]?.spans[]?
+            | {
+                name,
+                attrs: (
+                  [ .attributes[]?
+                    | select(.key == \"graph.run_id\" or .key == \"transport.outcome\" or .key == \"shell.kind\" or .key == \"inference.profile\" or .key == \"benchmark.suite\" or .key == \"benchmark.outcome\")
+                    | { (.key): (.value.stringValue // .value.intValue // .value.boolValue) }
+                  ] | add // {}
+                )
+              }
+            | select((.attrs | length) > 0)
+          ] | .[]
+        " "$dir/traces.jsonl"
+      fi
+      if [ -f "$dir/metrics.jsonl" ] && [ -s "$dir/metrics.jsonl" ]; then
+        echo "--- Metric names ---"
+        jq -c "[.resourceMetrics[]?.scopeMetrics[]?.metrics[]?.name] | group_by(.) | map({metric: .[0], count: length}) | .[]" "$dir/metrics.jsonl"
+      fi
+      if [ -f "$dir/logs.jsonl" ] && [ -s "$dir/logs.jsonl" ]; then
+        echo "--- Log severities ---"
+        jq -c "[.resourceLogs[]?.scopeLogs[]?.logRecords[]?.severityText // \"UNSET\"] | group_by(.) | map({severity: .[0], count: length}) | .[]" "$dir/logs.jsonl"
+      fi
+    '
+
+# Launch OTel Desktop Viewer (or SSH port-forward to a lab Grafana stack when OTEL_LAB_SSH_HOST is set)
+otel-viewer:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    if [ -n "${OTEL_LAB_SSH_HOST:-}" ]; then
+      local_port="${OTEL_LAB_LOCAL_PORT:-3000}"
+      remote_port="${OTEL_LAB_GRAFANA_PORT:-3000}"
+      echo "Forwarding http://127.0.0.1:${local_port} -> ${OTEL_LAB_SSH_HOST}:127.0.0.1:${remote_port}..."
+      exec ssh -N -L "${local_port}:127.0.0.1:${remote_port}" "${OTEL_LAB_SSH_HOST}"
+    fi
+    exec nix develop --command otel-desktop-viewer
+
+# Run #[ignore] collector-backed OTel E2E integration tests against an ephemeral collector
+test-otel-e2e:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    nix develop --command bash -Eeuo pipefail -c '
+      run_root="${OTEL_RUN_ROOT:-.otel-runs}"
+      run_id="e2e-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+      run_dir="$(pwd)/$run_root/$run_id"
+      mkdir -p "$run_dir"
+      export OTEL_RUN_DIR="$run_dir"
+      export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4317"
+      export OTEL_SDK_DISABLED="false"
+      col_args=(--config config/otel-test.yaml)
+      if [ -n "${OTEL_LAB_ENDPOINT:-}" ]; then
+        col_args+=(--config config/otel-lab.yaml)
+      fi
+      otelcol-contrib "${col_args[@]}" > "$run_dir/collector-stdout.log" 2> "$run_dir/collector-stderr.log" &
+      col_pid=$!
+      cleanup() {
+        kill "$col_pid" 2>/dev/null || true
+        wait "$col_pid" 2>/dev/null || true
+      }
+      trap cleanup EXIT INT TERM
+      ready=false
+      for _ in $(seq 1 40); do
+        if (echo > /dev/tcp/127.0.0.1/4317) 2>/dev/null; then
+          ready=true
+          break
+        fi
+        sleep 0.15
+      done
+      if [ "$ready" != true ]; then
+        echo "error: ephemeral otelcol-contrib did not become ready" >&2
+        cat "$run_dir/collector-stderr.log" >&2 || true
+        exit 1
+      fi
+      RUST_TEST_THREADS=1 cargo test --workspace -- --ignored otel --nocapture
+    '
+
 # Run offline s21 evaluation suites and test harness
 eval-test:
     RUST_TEST_THREADS=1 nix develop --command cargo test --offline --workspace eval:: -- --nocapture

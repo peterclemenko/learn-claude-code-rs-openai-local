@@ -1,0 +1,24 @@
+# Optional fan-out overlay for forwarding local OTel evidence to a shared lab
+# stack (Grafana Tempo/Loki/Mimir or OpenObserve) alongside the local JSONL sink.
+# Usage:
+#   OTEL_RUN_DIR=.otel-runs/lab OTEL_LAB_ENDPOINT=http://127.0.0.1:4318 \
+#     otelcol-contrib --config config/otel-test.yaml --config config/otel-lab.yaml
+
+exporters:
+  otlphttp/lab:
+    endpoint: ${env:OTEL_LAB_ENDPOINT}
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/traces, otlphttp/lab]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/metrics, otlphttp/lab]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/logs, otlphttp/lab]

@@ -1,0 +1,75 @@
+{
+  "title": "learn-claude-code-rs-openai-local — OTel Eval & Graph Observability",
+  "uid": "learn-claude-code-otel-eval",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": ["otel", "agent", "s21", "graph"],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Graph Runs & Stale-Epoch Drops",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.graph.id != \"\" && span.graph.run_id != \"\" }"
+        },
+        {
+          "refId": "B",
+          "queryType": "traceql",
+          "query": "{ span.transport.outcome = \"stale_epoch\" }"
+        }
+      ],
+      "description": "Tracks active/failed graph.run_id executions, node.id transitions, and transport.outcome=\"stale_epoch\" drops."
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "shell_exec Latency & Denials by shell.kind",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.tool.name = \"shell_exec\" } | by(span.shell.kind)"
+        }
+      ],
+      "description": "Tracks shell_exec duration (Bash, Nu, Posh), timeout kills, and PermissionManager denials."
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Inference Profile Errors & Context-Window Clamping",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.inference.profile != \"\" }"
+        }
+      ],
+      "description": "Tracks inference.profile (iOS_local_llm_server vs iOS_ai_local), HTTP 429/Retry-After spikes, connect errors, and context_window_tokens clamping."
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "s21 Benchmark Outcomes (swe_bench / swe_bench_pro)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.benchmark.suite != \"\" }"
+        }
+      ],
+      "description": "Correlates benchmark.suite, benchmark.instance_id, and benchmark.outcome directly to trace_id."
+    }
+  ]
+}

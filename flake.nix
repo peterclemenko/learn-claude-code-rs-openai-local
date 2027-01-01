@@ -23,6 +23,18 @@
         ./nix/modules/rust.nix
       ];
 
+      perSystem = { pkgs, ... }: {
+        checks.otel-config-valid = pkgs.runCommand "check-otel-test-config"
+          {
+            nativeBuildInputs = [ pkgs.opentelemetry-collector-contrib ];
+          } ''
+          export OTEL_RUN_DIR="$TMPDIR/otel-run"
+          mkdir -p "$OTEL_RUN_DIR"
+          otelcol-contrib validate --config ${./config/otel-test.yaml}
+          touch "$out"
+        '';
+      };
+
       flake.nixosModules.observability = import ./nix/modules/observability.nix;
     };
 }
