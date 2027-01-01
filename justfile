@@ -284,7 +284,7 @@ test-otel-e2e:
     }
     trap cleanup EXIT INT TERM
     ready=false
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 80); do
       if ! kill -0 "$col_pid" 2>/dev/null; then
         echo "error: ephemeral otelcol-contrib exited early" >&2
         cat "$run_dir/collector-stderr.log" >&2 || true
@@ -294,13 +294,14 @@ test-otel-e2e:
         ready=true
         break
       fi
-      sleep 0.15
+      sleep 0.25
     done
     if [ "$ready" != true ]; then
       echo "error: ephemeral otelcol-contrib did not become ready" >&2
       cat "$run_dir/collector-stderr.log" >&2 || true
       exit 1
     fi
+    cargo test --workspace --no-run
     if ! timeout --signal=TERM --kill-after=5s "${OTEL_E2E_TIMEOUT:-120s}" env RUST_TEST_THREADS=1 cargo test --workspace -- --ignored otel --nocapture; then
       echo "error: test-otel-e2e failed; collector-stderr.log follows:" >&2
       cat "$run_dir/collector-stderr.log" >&2 || true

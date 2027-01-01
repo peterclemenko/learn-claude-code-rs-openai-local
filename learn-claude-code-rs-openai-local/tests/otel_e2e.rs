@@ -58,5 +58,39 @@ async fn otel_collector_e2e_exports_run_artifacts() -> Result<()> {
         );
     }
 
+    let logs_path = run_dir.join("logs.jsonl");
+    let mut logs_content = String::new();
+    for _ in 0..20 {
+        if let Ok(read) = tokio::fs::read_to_string(&logs_path).await
+            && read.contains("s21 OTel E2E probe event")
+        {
+            logs_content = read;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        logs_content.contains("s21 OTel E2E probe event"),
+        "expected exported OTLP log event in {}",
+        logs_path.display()
+    );
+
+    let metrics_path = run_dir.join("metrics.jsonl");
+    let mut metrics_content = String::new();
+    for _ in 0..20 {
+        if let Ok(read) = tokio::fs::read_to_string(&metrics_path).await
+            && read.contains("s21.otel.e2e.probe.count")
+        {
+            metrics_content = read;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        metrics_content.contains("s21.otel.e2e.probe.count"),
+        "expected exported OTLP metric in {}",
+        metrics_path.display()
+    );
+
     Ok(())
 }

@@ -27,7 +27,7 @@ fs4 = "1.1.0"
 futures-util = "0.3.31"
 inquire = "0.9.4"
 opentelemetry = "0.33.1"
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "tls-ring", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "tls-ring", "trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 proc-macro2 = "1.0.107"
 quote = "1.0.47"

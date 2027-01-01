@@ -1,69 +1,237 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::{
+    KeyValue, global,
+    logs::{AnyValue, LogRecord as _, Logger, LoggerProvider as _, Severity},
+    trace::TracerProvider as _,
+};
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
-use tracing::{info_span, instrument};
-use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use opentelemetry_sdk::{
+    Resource,
+    logs::{SdkLogRecord, SdkLogger, SdkLoggerProvider},
+    metrics::SdkMeterProvider,
+    trace::SdkTracerProvider,
+};
+use tracing::{Event, Subscriber, info, info_span, instrument};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context as LayerContext, SubscriberExt},
+    util::SubscriberInitExt,
+};
 
-/// Handle to the active OpenTelemetry tracer provider for flushing and shutdown.
+/// Handle to the active OpenTelemetry trace, log, and metric providers for flushing and shutdown.
 ///
 /// # Architectural Invariants
 /// - Keeps all telemetry off ACP `stdout` so JSON-RPC streams remain uncorrupted.
 /// - Must be flushed and shut down before inspecting file-backed collector outputs.
 pub struct TelemetryProvider {
-    provider: Option<SdkTracerProvider>,
+    tracer_provider: Option<SdkTracerProvider>,
+    logger_provider: Option<SdkLoggerProvider>,
+    meter_provider: Option<SdkMeterProvider>,
 }
 
 impl TelemetryProvider {
-    /// Forces any buffered spans in the batch processor to be exported immediately.
+    /// Forces any buffered traces, logs, and metrics to be exported immediately.
     ///
     /// # Errors
-    /// Returns an error if the underlying [`SdkTracerProvider`] fails to flush.
+    /// Returns an error if any underlying OpenTelemetry provider fails to flush.
     pub fn force_flush(&self) -> Result<()> {
-        if let Some(provider) = &self.provider {
+        if let Some(provider) = &self.tracer_provider {
             provider
                 .force_flush()
                 .context("Failed to flush OpenTelemetry spans")?;
         }
-        Ok(())
-    }
-
-    /// Flushes buffered spans and shuts down the tracer provider with the default timeout.
-    ///
-    /// # Errors
-    /// Returns an error if flushing or shutting down the [`SdkTracerProvider`] fails.
-    pub fn shutdown(&self) -> Result<()> {
-        if let Some(provider) = &self.provider {
+        if let Some(provider) = &self.logger_provider {
             provider
-                .shutdown()
-                .context("Failed to flush OpenTelemetry spans")?;
+                .force_flush()
+                .context("Failed to flush OpenTelemetry logs")?;
+        }
+        if let Some(provider) = &self.meter_provider {
+            provider
+                .force_flush()
+                .context("Failed to flush OpenTelemetry metrics")?;
         }
         Ok(())
     }
 
-    /// Forces a flush and shuts down the tracer provider within the given `timeout`.
+    /// Flushes buffered telemetry and shuts down all providers with default timeouts.
+    ///
+    /// # Errors
+    /// Returns an error if flushing or shutting down any provider fails.
+    pub fn shutdown(&self) -> Result<()> {
+        if let Some(provider) = &self.tracer_provider {
+            provider
+                .shutdown()
+                .context("Failed to shut down OpenTelemetry tracer provider")?;
+        }
+        if let Some(provider) = &self.logger_provider {
+            provider
+                .shutdown()
+                .context("Failed to shut down OpenTelemetry logger provider")?;
+        }
+        if let Some(provider) = &self.meter_provider {
+            provider
+                .shutdown()
+                .context("Failed to shut down OpenTelemetry meter provider")?;
+        }
+        Ok(())
+    }
+
+    /// Forces a flush and shuts down all OpenTelemetry providers within the given `timeout`.
     ///
     /// # Arguments
-    /// * `timeout` - Maximum duration to wait for exporter shutdown.
+    /// * `timeout` - Maximum duration to wait for each exporter shutdown.
     ///
     /// # Errors
     /// Returns an error if flushing or timed shutdown fails.
     pub fn force_flush_and_shutdown(&self, timeout: Duration) -> Result<()> {
-        if let Some(provider) = &self.provider {
-            provider
-                .force_flush()
-                .context("Failed to force-flush OpenTelemetry spans")?;
+        self.force_flush()?;
+        if let Some(provider) = &self.tracer_provider {
             provider
                 .shutdown_with_timeout(timeout)
                 .context("Failed to shut down OpenTelemetry tracer provider")?;
+        }
+        if let Some(provider) = &self.logger_provider {
+            provider
+                .shutdown_with_timeout(timeout)
+                .context("Failed to shut down OpenTelemetry logger provider")?;
+        }
+        if let Some(provider) = &self.meter_provider {
+            provider
+                .shutdown_with_timeout(timeout)
+                .context("Failed to shut down OpenTelemetry meter provider")?;
         }
         Ok(())
     }
 }
 
-/// Initializes the global `tracing` subscriber and optional OTLP span exporter.
+fn build_resource(service_name: &str) -> Resource {
+    Resource::builder_empty()
+        .with_service_name(service_name.to_owned())
+        .build()
+}
+
+fn build_otlp_providers(
+    endpoint: &str,
+    service_name: &str,
+) -> Result<(SdkTracerProvider, SdkLoggerProvider, SdkMeterProvider)> {
+    let resource = build_resource(service_name);
+
+    let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()
+        .context("Failed to configure OTLP metric exporter")?;
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter)
+        .with_resource(resource.clone())
+        .build();
+    global::set_meter_provider(meter_provider.clone());
+
+    let log_exporter = opentelemetry_otlp::LogExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()
+        .context("Failed to configure OTLP log exporter")?;
+    let logger_provider = SdkLoggerProvider::builder()
+        .with_batch_exporter(log_exporter)
+        .with_resource(resource.clone())
+        .build();
+
+    let span_exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()
+        .context("Failed to configure OTLP span exporter")?;
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_batch_exporter(span_exporter)
+        .with_resource(resource)
+        .build();
+    global::set_tracer_provider(tracer_provider.clone());
+
+    Ok((tracer_provider, logger_provider, meter_provider))
+}
+
+struct OtelLogLayer {
+    logger: SdkLogger,
+}
+
+impl OtelLogLayer {
+    fn new(logger_provider: &SdkLoggerProvider, scope_name: &str) -> Self {
+        Self {
+            logger: logger_provider.logger(scope_name.to_owned()),
+        }
+    }
+}
+
+struct LogFieldVisitor<'a> {
+    record: &'a mut SdkLogRecord,
+    message: Option<String>,
+}
+
+impl tracing::field::Visit for LogFieldVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.record
+                .add_attribute(field.name(), AnyValue::from(format!("{value:?}")));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_owned());
+        } else {
+            self.record
+                .add_attribute(field.name(), AnyValue::from(value.to_owned()));
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.record
+            .add_attribute(field.name(), AnyValue::from(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.record
+            .add_attribute(field.name(), AnyValue::from(value as i64));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.record
+            .add_attribute(field.name(), AnyValue::from(value));
+    }
+}
+
+impl<S: Subscriber> Layer<S> for OtelLogLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+        let meta = event.metadata();
+        let severity = match *meta.level() {
+            tracing::Level::ERROR => Severity::Error,
+            tracing::Level::WARN => Severity::Warn,
+            tracing::Level::INFO => Severity::Info,
+            tracing::Level::DEBUG => Severity::Debug,
+            tracing::Level::TRACE => Severity::Trace,
+        };
+        let mut record = self.logger.create_log_record();
+        record.set_severity_number(severity);
+        record.set_severity_text(meta.level().as_str());
+        record.set_target(meta.target().to_owned());
+        let mut visitor = LogFieldVisitor {
+            record: &mut record,
+            message: None,
+        };
+        event.record(&mut visitor);
+        if let Some(msg) = visitor.message {
+            record.set_body(AnyValue::from(msg));
+        }
+        self.logger.emit(record);
+    }
+}
+
+/// Initializes the global `tracing` subscriber and optional OTLP trace, log, and metric exporters.
 ///
 /// # Arguments
 /// * `enabled` - Default telemetry enablement from `agent.ron` (overridden by `OTEL_SDK_DISABLED`).
@@ -73,7 +241,7 @@ impl TelemetryProvider {
 /// * `verbose` - Enables `DEBUG` level for the `stderr` layer when `stderr_logs` is true.
 ///
 /// # Errors
-/// Returns an error if environment variables are invalid, the OTLP exporter fails to build,
+/// Returns an error if environment variables are invalid, an OTLP exporter fails to build,
 /// or the global `tracing` subscriber is already initialized.
 pub fn init_telemetry(
     enabled: bool,
@@ -102,30 +270,26 @@ pub fn init_telemetry(
                 .try_init()
                 .context("Failed to initialize OpenTelemetry-only tracing subscriber")?;
         }
-        return Ok(TelemetryProvider { provider: None });
+        return Ok(TelemetryProvider {
+            tracer_provider: None,
+            logger_provider: None,
+            meter_provider: None,
+        });
     }
 
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .unwrap_or_else(|_| fallback_endpoint.to_owned());
     let service_name =
         std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| service_name.to_owned());
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()
-        .context("Failed to configure OTLP span exporter")?;
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(
-            Resource::builder_empty()
-                .with_service_name(service_name.clone())
-                .build(),
-        )
-        .build();
-    let tracer = provider.tracer(service_name);
+    let (tracer_provider, logger_provider, meter_provider) =
+        build_otlp_providers(&endpoint, &service_name)?;
+    let tracer = tracer_provider.tracer(service_name.clone());
+    let log_layer = OtelLogLayer::new(&logger_provider, &service_name);
+
     if stderr_logs {
         tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(tracer))
+            .with(log_layer)
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
@@ -140,51 +304,47 @@ pub fn init_telemetry(
     } else {
         tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(tracer))
+            .with(log_layer)
             .try_init()
             .context("Failed to initialize OpenTelemetry tracing subscriber")?;
     }
     Ok(TelemetryProvider {
-        provider: Some(provider),
+        tracer_provider: Some(tracer_provider),
+        logger_provider: Some(logger_provider),
+        meter_provider: Some(meter_provider),
     })
 }
 
 /// Initializes an OTLP gRPC [`TelemetryProvider`] for collector-backed integration tests.
 ///
 /// Uses pure-Rust `tonic` transport without any `stdout` or `stderr` `fmt` layers so ACP
-/// output streams remain untouched.
+/// output streams remain untouched, and exports traces, logs, and metrics.
 ///
 /// # Arguments
 /// * `endpoint` - OTLP gRPC collector endpoint (for example, `http://127.0.0.1:4317`).
 /// * `service_name` - OpenTelemetry `service.name` resource attribute for the test run.
 ///
 /// # Errors
-/// Returns an error if the OTLP exporter cannot be built or the global subscriber is already set.
+/// Returns an error if an OTLP exporter cannot be built or the global subscriber is already set.
 pub fn init_otlp_for_test(endpoint: &str, service_name: &str) -> Result<TelemetryProvider> {
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()
-        .context("Failed to configure OTLP test span exporter")?;
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(
-            Resource::builder_empty()
-                .with_service_name(service_name.to_owned())
-                .build(),
-        )
-        .build();
-    let tracer = provider.tracer(service_name.to_owned());
+    let (tracer_provider, logger_provider, meter_provider) =
+        build_otlp_providers(endpoint, service_name)?;
+    let tracer = tracer_provider.tracer(service_name.to_owned());
+    let log_layer = OtelLogLayer::new(&logger_provider, service_name);
     tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
+        .with(log_layer)
         .try_init()
         .context("Failed to initialize OTLP test tracing subscriber")?;
     Ok(TelemetryProvider {
-        provider: Some(provider),
+        tracer_provider: Some(tracer_provider),
+        logger_provider: Some(logger_provider),
+        meter_provider: Some(meter_provider),
     })
 }
 
-/// Emits an instrumented probe span carrying representative agent, graph, shell, inference,
-/// and benchmark attributes for OTLP collector verification.
+/// Emits an instrumented probe span, structured OTLP log event, and OTLP metric counter
+/// carrying representative agent, graph, shell, inference, and benchmark attributes.
 ///
 /// # Arguments
 /// * `probe_name` - Logical probe identifier recorded as `probe.name`.
@@ -208,6 +368,14 @@ pub fn record_probe_span(probe_name: &str) {
         otel.kind = "internal",
     )
     .entered();
+    info!(
+        probe.name = %probe_name,
+        graph.run_id = "otel-e2e-run",
+        "s21 OTel E2E probe event"
+    );
+    let meter = global::meter("learn-claude-code-otel-e2e");
+    let counter = meter.u64_counter("s21.otel.e2e.probe.count").build();
+    counter.add(1, &[KeyValue::new("probe.name", probe_name.to_owned())]);
 }
 
 fn telemetry_enabled(config_enabled: bool) -> Result<bool> {
