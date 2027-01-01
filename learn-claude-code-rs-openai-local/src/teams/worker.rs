@@ -151,43 +151,45 @@ impl AutonomousWorkerManager {
         if agent_id.trim().is_empty() || role.trim().is_empty() {
             bail!("worker agent_id and role must not be empty");
         }
-        let mut workers = self
-            .workers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("worker manager mutex is poisoned"))?;
-        if workers.len() >= self.config.max_workers {
-            bail!("max_workers limit reached");
-        }
-        if workers.contains_key(&agent_id) {
-            return Ok(WorkerInfo {
+        let info = {
+            let mut workers = self
+                .workers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("worker manager mutex is poisoned"))?;
+            if workers.len() >= self.config.max_workers {
+                bail!("max_workers limit reached");
+            }
+            if workers.contains_key(&agent_id) {
+                return Ok(WorkerInfo {
+                    agent_id: agent_id.clone(),
+                    role,
+                    team_id: self.team_id.clone(),
+                    status: *workers[&agent_id]
+                        .status
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("worker status mutex is poisoned"))?,
+                });
+            }
+            let info = WorkerInfo {
                 agent_id: agent_id.clone(),
-                role,
+                role: role.clone(),
                 team_id: self.team_id.clone(),
-                status: *workers[&agent_id]
-                    .status
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("worker status mutex is poisoned"))?,
+                status: TeammateStatus::Working,
+            };
+            let status = Arc::new(Mutex::new(TeammateStatus::Working));
+            let stop = CancellationToken::new();
+            let idle_requested = Arc::new(Notify::new());
+            let join = Arc::new(Mutex::new(None));
+            let handle = Arc::new(WorkerHandle {
+                info: info.clone(),
+                status: Arc::clone(&status),
+                stop: stop.child_token(),
+                idle_requested: Arc::clone(&idle_requested),
+                join: Arc::clone(&join),
             });
-        }
-        let info = WorkerInfo {
-            agent_id: agent_id.clone(),
-            role: role.clone(),
-            team_id: self.team_id.clone(),
-            status: TeammateStatus::Working,
+            workers.insert(agent_id.clone(), Arc::clone(&handle));
+            info
         };
-        let status = Arc::new(Mutex::new(TeammateStatus::Working));
-        let stop = CancellationToken::new();
-        let idle_requested = Arc::new(Notify::new());
-        let join = Arc::new(Mutex::new(None));
-        let handle = Arc::new(WorkerHandle {
-            info: info.clone(),
-            status: Arc::clone(&status),
-            stop: stop.child_token(),
-            idle_requested: Arc::clone(&idle_requested),
-            join: Arc::clone(&join),
-        });
-        workers.insert(agent_id.clone(), Arc::clone(&handle));
-        drop(workers);
 
         self.dispatch_worker_event(
             HookEvent::WorkerStarted,
@@ -206,6 +208,17 @@ impl AutonomousWorkerManager {
         )
         .await;
 
+        let handle = {
+            let workers = self
+                .workers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("worker manager mutex is poisoned"))?;
+            Arc::clone(
+                workers
+                    .get(&agent_id)
+                    .ok_or_else(|| anyhow::anyhow!("worker '{}' not found", agent_id))?,
+            )
+        };
         let join_handle = tokio::spawn(worker_loop(
             handle,
             Arc::new(self.config.clone()),
@@ -214,7 +227,13 @@ impl AutonomousWorkerManager {
             Arc::clone(&self.hooks),
             Arc::clone(&self.permissions),
         ));
-        *join
+        *self
+            .workers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("worker manager mutex is poisoned"))?
+            .get(&agent_id)
+            .ok_or_else(|| anyhow::anyhow!("worker '{}' not found", agent_id))?
+            .join
             .lock()
             .map_err(|_| anyhow::anyhow!("worker join mutex is poisoned"))? = Some(join_handle);
         Ok(info)
@@ -828,14 +847,18 @@ mod tests {
         Arc<dyn TaskBackend>,
     ) {
         let hooks = Arc::new(HookDispatcher::disabled());
-        let mut team_config = TeamSystemConfig::default();
-        team_config.autonomous = autonomous;
+        let team_config = TeamSystemConfig {
+            autonomous,
+            ..TeamSystemConfig::default()
+        };
         let teams = Arc::new(
             TeamMessageSystem::new(team_config, Arc::clone(&hooks), Arc::clone(&permissions))
                 .unwrap(),
         );
-        let mut task_config = TaskSystemConfig::default();
-        task_config.storage_dir = temp_task_dir("worker");
+        let task_config = TaskSystemConfig {
+            storage_dir: temp_task_dir("worker"),
+            ..TaskSystemConfig::default()
+        };
         let tasks: Arc<dyn TaskBackend> = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
         let manager = Arc::new(
             AutonomousWorkerManager::new(
@@ -1476,7 +1499,7 @@ mod tests {
         use tracing::{Instrument, instrument::WithSubscriber as _};
         use tracing_subscriber::prelude::*;
 
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

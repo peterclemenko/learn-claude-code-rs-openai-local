@@ -127,7 +127,7 @@ impl HookRunner {
                 let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
                 let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let exit_code = output.status.code().map(i32::from).unwrap_or(-1) as i64;
+                let exit_code = output.status.code().unwrap_or(-1) as i64;
                 let span = tracing::Span::current();
                 span.record("hook.exit_code", exit_code);
                 span.record("hook.duration_ms", duration_ms);

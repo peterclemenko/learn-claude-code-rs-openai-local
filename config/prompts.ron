@@ -1,4 +1,4 @@
 (
     // The initial prompt slot; the matching file is config/prompts/coding.ron.
-    default_prompt: "concise",
+    default_prompt: "coding",
 )

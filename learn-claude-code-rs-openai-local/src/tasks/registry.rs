@@ -240,8 +240,10 @@ mod tests {
     #[test]
     fn registry_switches_between_noop_and_persistent_backends() {
         let registry = TaskRegistry::new();
-        let mut config = TaskSystemConfig::default();
-        config.backend = "noop".to_owned();
+        let mut config = TaskSystemConfig {
+            backend: "noop".to_owned(),
+            ..TaskSystemConfig::default()
+        };
         assert_eq!(registry.build(&config).unwrap().backend_name(), "noop");
 
         config.backend = "naive_task_system".to_owned();
@@ -261,8 +263,10 @@ mod tests {
     #[test]
     fn registry_reports_unknown_backend_and_invalid_options() {
         let registry = TaskRegistry::new();
-        let mut config = TaskSystemConfig::default();
-        config.backend = "custom_missing".to_owned();
+        let mut config = TaskSystemConfig {
+            backend: "custom_missing".to_owned(),
+            ..TaskSystemConfig::default()
+        };
         let error = registry.build(&config).err().unwrap().to_string();
         assert!(error.contains("naive_task_system"));
         assert!(error.contains("beads_ron"));
@@ -298,8 +302,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut config = TaskSystemConfig::default();
-        config.backend = "custom".to_owned();
+        let mut config = TaskSystemConfig {
+            backend: "custom".to_owned(),
+            ..TaskSystemConfig::default()
+        };
         assert!(registry.build(&config).is_err());
         config
             .backend_options
@@ -311,8 +317,10 @@ mod tests {
     fn global_registry_accepts_custom_backends() {
         super::register_task_backend("test_task_backend", |_| Ok(Arc::new(NoopTaskBackend)))
             .unwrap();
-        let mut config = TaskSystemConfig::default();
-        config.backend = "test_task_backend".to_owned();
+        let config = TaskSystemConfig {
+            backend: "test_task_backend".to_owned(),
+            ..TaskSystemConfig::default()
+        };
         assert_eq!(
             build_task_system_from_config(&config)
                 .unwrap()

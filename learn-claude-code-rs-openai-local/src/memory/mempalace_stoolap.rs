@@ -831,8 +831,10 @@ mod tests {
     };
 
     fn config() -> MemorySystemConfig {
-        let mut config = MemorySystemConfig::default();
-        config.backend = "mempalace_stoolap".to_owned();
+        let mut config = MemorySystemConfig {
+            backend: "mempalace_stoolap".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         config.mempalace_stoolap.storage_mode = "memory".to_owned();
         config.mempalace_stoolap.vector_dimensions = 2;
         config
@@ -974,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_mempalace_operations_export_backend_and_operation_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

@@ -257,6 +257,7 @@ impl Agent {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_chat_client_and_compaction(
         config: AgentRonConfig,
         todo_state: Arc<Mutex<TodoState>>,
@@ -283,6 +284,7 @@ impl Agent {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_runtime(
         config: AgentRonConfig,
         todo_state: Arc<Mutex<TodoState>>,
@@ -1908,15 +1910,17 @@ mod tests {
             config::MemorySystemConfig,
         };
 
-        let mut memory_config = MemorySystemConfig::default();
-        memory_config.storage_dir = std::env::temp_dir().join(format!(
-            "agent-memory-context-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let memory_config = MemorySystemConfig {
+            storage_dir: std::env::temp_dir().join(format!(
+                "agent-memory-context-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            ..MemorySystemConfig::default()
+        };
         let memory = Arc::new(NaiveMemorySystem::open(&memory_config).unwrap());
         memory
             .remember(MemoryEntry {
@@ -2093,7 +2097,7 @@ mod tests {
 
     #[tokio::test]
     async fn matched_skill_is_injected_and_traced_during_the_mock_chat_cycle() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let client = Arc::new(MockChatClient::new(vec![
             response(
                 None,
@@ -2433,7 +2437,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_delegations_propagate_opentelemetry_trace_and_parent_ids() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let client = Arc::new(MockChatClient::new(vec![
             response(
                 None,

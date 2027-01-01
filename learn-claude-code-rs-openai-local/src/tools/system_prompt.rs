@@ -55,18 +55,18 @@ impl ToonTool for SelectSystemPromptTool {
                     None
                 }
             });
-            match fields.as_mut().and_then(|fields| {
-                (fields.len() >= 1).then(|| SelectSystemPromptRequest {
-                    action: fields.first().unwrap_or(&"").to_string(),
-                    name: fields
-                        .get(1)
-                        .filter(|value| !value.is_empty())
-                        .map(|value| (*value).to_string()),
+            fields
+                .as_mut()
+                .and_then(|fields| {
+                    (!fields.is_empty()).then(|| SelectSystemPromptRequest {
+                        action: fields.first().unwrap_or(&"").to_string(),
+                        name: fields
+                            .get(1)
+                            .filter(|value| !value.is_empty())
+                            .map(|value| (*value).to_string()),
+                    })
                 })
-            }) {
-                Some(request) => request,
-                None => SelectSystemPromptRequest::default(),
-            }
+                .unwrap_or_default()
         };
 
         match request.action.trim().to_ascii_lowercase().as_str() {

@@ -173,7 +173,7 @@ proptest! {
         prop_assert!(McpToolName::new(&nested, "srv", "tool").is_err());
         prop_assert!(McpToolName::new("plg", &nested, "tool").is_err());
         prop_assert!(McpToolName::new("plg", "srv", &nested).is_err());
-        prop_assert!(McpToolName::parse(&format!("mcp__plg__srv__a__b")).is_err());
+        prop_assert!(McpToolName::parse("mcp__plg__srv__a__b").is_err());
 
         // Empty segments.
         prop_assert!(McpToolName::new("", "srv", "tool").is_err());
@@ -254,7 +254,7 @@ proptest! {
         prop_assert!(!single.contains('\r'));
         prop_assert!(!single.contains('\0'));
 
-        let table = toon_table("untrusted", &["payload"], &[encoded.clone()]);
+        let table = toon_table("untrusted", &["payload"], std::slice::from_ref(&encoded));
         prop_assert_eq!(table.lines().count(), 2);
     }
 

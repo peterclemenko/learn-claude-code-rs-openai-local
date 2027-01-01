@@ -277,8 +277,10 @@ mod tests {
 
     #[tokio::test]
     async fn registry_selects_noop_or_naive_memory_from_configuration() {
-        let mut config = MemorySystemConfig::default();
-        config.backend = "noop".to_owned();
+        let mut config = MemorySystemConfig {
+            backend: "noop".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         let noop = MemoryRegistry::new().build(&config).unwrap();
         assert_eq!(noop.backend_name(), "noop");
 
@@ -326,8 +328,10 @@ mod tests {
         registry
             .register("custom", |_| Ok(Arc::new(NoopMemoryBackend)))
             .unwrap();
-        let mut config = MemorySystemConfig::default();
-        config.backend = "custom".to_owned();
+        let config = MemorySystemConfig {
+            backend: "custom".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         let backend = registry.build(&config).unwrap();
         assert_eq!(backend.backend_name(), "noop");
     }
@@ -350,8 +354,10 @@ mod tests {
             ["mempalace_stoolap", "naive_memory_system", "noop"]
         );
 
-        let mut config = MemorySystemConfig::default();
-        config.backend = "noop".to_owned();
+        let mut config = MemorySystemConfig {
+            backend: "noop".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         config
             .backend_options
             .insert("typo".to_owned(), "value".to_owned());
@@ -362,8 +368,10 @@ mod tests {
 
     #[test]
     fn registry_unknown_backend_error_lists_registered_ids() {
-        let mut config = MemorySystemConfig::default();
-        config.backend = "not_registered".to_owned();
+        let config = MemorySystemConfig {
+            backend: "not_registered".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         let failure = MemoryRegistry::new()
             .build(&config)
             .err()
@@ -384,8 +392,10 @@ mod tests {
                 |config| super::validate_backend_options(config, &["endpoint"]),
             )
             .unwrap();
-        let mut config = MemorySystemConfig::default();
-        config.backend = "strict_custom".to_owned();
+        let mut config = MemorySystemConfig {
+            backend: "strict_custom".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         config
             .backend_options
             .insert("endpont".to_owned(), "local".to_owned());
@@ -398,8 +408,10 @@ mod tests {
     fn config_selects_a_globally_registered_custom_backend() {
         super::register_memory_backend("test_custom_backend", |_| Ok(Arc::new(NoopMemoryBackend)))
             .unwrap();
-        let mut config = MemorySystemConfig::default();
-        config.backend = "test_custom_backend".to_owned();
+        let config = MemorySystemConfig {
+            backend: "test_custom_backend".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         assert_eq!(
             super::build_memory_from_config(&config)
                 .unwrap()

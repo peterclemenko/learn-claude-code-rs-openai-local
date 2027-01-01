@@ -134,15 +134,17 @@ impl HookEvent {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum HookMatcher {
+    #[default]
     All,
     Glob(String),
     Regex(String),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum HookPayloadFormat {
+    #[default]
     Json,
     Ron,
 }
@@ -161,8 +163,9 @@ pub(crate) enum HookBackend {
     },
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum FailureMode {
+    #[default]
     FailOpen,
     FailClosed,
 }
@@ -226,24 +229,6 @@ impl HookConfig {
             }
         }
         Ok(())
-    }
-}
-
-impl Default for FailureMode {
-    fn default() -> Self {
-        Self::FailOpen
-    }
-}
-
-impl Default for HookMatcher {
-    fn default() -> Self {
-        Self::All
-    }
-}
-
-impl Default for HookPayloadFormat {
-    fn default() -> Self {
-        Self::Json
     }
 }
 

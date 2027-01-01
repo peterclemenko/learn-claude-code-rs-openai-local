@@ -227,8 +227,10 @@ mod tests {
         assert!(TaskSystemConfig::load(path).is_err());
         fs::remove_dir_all(root).unwrap();
 
-        let mut config = TaskSystemConfig::default();
-        config.list_limit = 0;
+        let config = TaskSystemConfig {
+            list_limit: 0,
+            ..TaskSystemConfig::default()
+        };
         assert!(config.validate().is_err());
     }
 

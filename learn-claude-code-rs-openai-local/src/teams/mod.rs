@@ -133,10 +133,10 @@ impl MessageIdWindow {
         if self.seen.contains(&id) {
             return false;
         }
-        if self.ids.len() == self.capacity {
-            if let Some(expired) = self.ids.pop_front() {
-                self.seen.remove(&expired);
-            }
+        if self.ids.len() == self.capacity
+            && let Some(expired) = self.ids.pop_front()
+        {
+            self.seen.remove(&expired);
         }
         self.seen.insert(id.clone());
         self.ids.push_back(id);
@@ -1466,11 +1466,13 @@ mod tests {
         crate::test_telemetry::run_test_case(
             "teams::tests::otel_team_publish_drain_is_bounded_toon_and_trace_linked",
             || {
-                let mut config = TeamSystemConfig::default();
-                config.team_id = "s15".to_owned();
-                config.role = "worker".to_owned();
-                config.max_queue_depth = 3;
-                config.turn_inbox_limit = 2;
+                let config = TeamSystemConfig {
+                    team_id: "s15".to_owned(),
+                    role: "worker".to_owned(),
+                    max_queue_depth: 3,
+                    turn_inbox_limit: 2,
+                    ..TeamSystemConfig::default()
+                };
                 let system = system(config);
 
                 system.publish("task", "task[1]{id}:\"one\"", None).unwrap();
@@ -1516,7 +1518,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_team_spans_record_transport_message_and_drain_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

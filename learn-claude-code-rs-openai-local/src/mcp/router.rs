@@ -184,7 +184,6 @@ impl McpToolRouter {
             .servers
             .iter()
             .filter(|server| server.enabled)
-            .cloned()
             .map(|config| {
                 Arc::new(McpServer::new(
                     config.clone(),

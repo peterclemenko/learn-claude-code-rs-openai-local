@@ -398,15 +398,19 @@ mod tests {
 
     #[test]
     fn invalid_memory_config_is_rejected() {
-        let mut config = MemorySystemConfig::default();
-        config.recall_limit = 0;
+        let config = MemorySystemConfig {
+            recall_limit: 0,
+            ..MemorySystemConfig::default()
+        };
         assert!(config.validate().is_err());
     }
 
     #[test]
     fn mempalace_config_rejects_invalid_storage_and_vector_settings() {
-        let mut config = MemorySystemConfig::default();
-        config.backend = "mempalace_stoolap".to_owned();
+        let mut config = MemorySystemConfig {
+            backend: "mempalace_stoolap".to_owned(),
+            ..MemorySystemConfig::default()
+        };
         assert!(config.validate().is_ok());
 
         config.mempalace_stoolap.vector_dimensions = 0;

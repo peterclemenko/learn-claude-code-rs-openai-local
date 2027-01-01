@@ -257,6 +257,7 @@ impl WorktreeManager {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         file.lock()
             .with_context(|| "Failed to acquire worktree index lock")?;
@@ -274,7 +275,7 @@ impl WorktreeManager {
             return Ok(WorktreeIndex::default());
         }
         let text = fs::read_to_string(&path)?;
-        Ok(ron::from_str(&text).context("Failed to parse worktree RON index")?)
+        ron::from_str(&text).context("Failed to parse worktree RON index")
     }
 
     fn atomic_write(path: &Path, text: &str) -> Result<()> {
@@ -328,6 +329,7 @@ impl WorktreeManager {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_span(
         name: &str,
         lane: &str,
@@ -610,6 +612,7 @@ impl WorktreeManager {
         Ok(record)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "worktree.run", skip(self, command), fields(worktree.lane = %name, task.id = %task_id, task.attempt = attempt, worker.id = %worker_id))]
     pub async fn run(
         &self,
@@ -740,6 +743,7 @@ impl WorktreeManager {
         Ok(!output.stdout.is_empty())
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "worktree.closeout", skip(self), fields(worktree.lane = %name, task.id = %task_id, task.attempt = attempt, worker.id = %worker_id))]
     pub async fn closeout(
         &self,
@@ -893,7 +897,7 @@ impl WorktreeManager {
             &record,
             "closeout",
             Some(worker_id),
-            &record
+            record
                 .closeout
                 .as_ref()
                 .map(|c| c.outcome.as_str())
@@ -973,11 +977,11 @@ impl WorktreeManager {
         task_id: Option<&str>,
         worktree: Option<&str>,
     ) -> Result<ScopedSubagent> {
-        if task_id.is_some() && worktree.is_some() {
+        if let (Some(task_id), Some(worktree)) = (task_id, worktree) {
             let lane = self
-                .status(worktree.unwrap())?
+                .status(worktree)?
                 .context("Scoped worktree lane does not exist")?;
-            if lane.task_id.as_deref() != task_id {
+            if lane.task_id.as_deref() != Some(task_id) {
                 bail!("sub_agent task_id/worktree mismatch");
             }
         }
@@ -990,10 +994,10 @@ impl WorktreeManager {
                 bail!("Task '{}' is not bound to a worktree lane", task_id);
             }
         }
-        if let Some(worktree) = worktree {
-            if self.status(worktree)?.is_none() {
-                bail!("Worktree lane '{}' does not exist", worktree);
-            }
+        if let Some(worktree) = worktree
+            && self.status(worktree)?.is_none()
+        {
+            bail!("Worktree lane '{}' does not exist", worktree);
         }
         if task_id.is_none() && worktree.is_none() && !self.config.allow_root_fallback {
             bail!("Root-workspace fallback is disabled; specify task_id or worktree");
@@ -1064,9 +1068,11 @@ mod tests {
         let lane_root = root.join(".lanes");
         fs::create_dir_all(&lane_root).unwrap();
         let task_dir = root.join("tasks");
-        let mut task_config = TaskSystemConfig::default();
-        task_config.backend = "naive_task_system".to_owned();
-        task_config.storage_dir = task_dir;
+        let task_config = TaskSystemConfig {
+            backend: "naive_task_system".to_owned(),
+            storage_dir: task_dir,
+            ..TaskSystemConfig::default()
+        };
         let tasks = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
         let manager = WorktreeManager::new(
             WorktreeManagerConfig::new(&lane_root, &root, false),

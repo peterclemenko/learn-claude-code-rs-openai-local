@@ -1432,7 +1432,7 @@ impl GrafeoStore for StoolapGrafeoStore {
             )
             .context("Failed to query Grafeo projection from Stoolap")?;
 
-        for row_result in rows {
+        if let Some(row_result) = rows.into_iter().next() {
             let row = row_result.context("Failed to read Grafeo projection row")?;
             let epoch: i64 = row.get(2)?;
             let status_ron: String = row.get(3)?;

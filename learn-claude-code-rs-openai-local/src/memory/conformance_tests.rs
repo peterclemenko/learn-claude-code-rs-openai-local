@@ -381,7 +381,7 @@ fn record_benchmark(operation: &str, corpus_size: usize, operations: usize, elap
 
 #[tokio::test]
 async fn memory_backend_conformance_suite_passes_for_builtin_and_custom_backends() -> Result<()> {
-    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
     let naive_dir = TestDirectory::new("naive-conformance");
     let naive_config_path =
         naive_dir.write_config("naive_memory_system", naive_dir.path().join("naive-store"));
@@ -419,7 +419,7 @@ async fn memory_backend_conformance_suite_passes_for_builtin_and_custom_backends
 
 #[tokio::test]
 async fn memory_config_selects_naive_noop_and_custom_backends() -> Result<()> {
-    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
     let directory = TestDirectory::new("backend-selection");
     let registry = custom_registry();
     for backend_name in [
@@ -449,7 +449,7 @@ async fn memory_config_selects_naive_noop_and_custom_backends() -> Result<()> {
 
 #[tokio::test]
 async fn memory_backend_concurrent_readers_and_writers_complete_without_errors() -> Result<()> {
-    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
     let directory = TestDirectory::new("concurrency");
     let config = MemorySystemConfig {
         storage_dir: directory.path().join("store"),
@@ -532,8 +532,10 @@ fn memory_corrupt_store_returns_an_error_without_panicking() -> Result<()> {
 fn otel_memory_config_registry_and_backend_operations_export_attributes() -> Result<()> {
     let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
     let telemetry = OtelCapture::new();
-    let mut invalid_config = MemorySystemConfig::default();
-    invalid_config.recall_limit = 0;
+    let invalid_config = MemorySystemConfig {
+        recall_limit: 0,
+        ..MemorySystemConfig::default()
+    };
     ensure!(invalid_config.validate().is_err());
 
     let directory = TestDirectory::new("otel-conformance");
@@ -653,7 +655,7 @@ fn otel_memory_config_registry_and_backend_operations_export_attributes() -> Res
 #[tokio::test]
 #[ignore = "manual performance benchmark; emits measurements as OTel span attributes"]
 async fn memory_benchmark_operation_latency_and_corpus_scaling() -> Result<()> {
-    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+    let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
     let telemetry = OtelCapture::new();
     let directory = TestDirectory::new("benchmark");
     for batch_size in [100, 1_000, 5_000] {

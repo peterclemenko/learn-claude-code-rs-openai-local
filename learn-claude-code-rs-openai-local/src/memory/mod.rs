@@ -382,7 +382,7 @@ mod tests {
 
         #[tokio::test]
         async fn otel_memory_operations_export_structured_spans_and_shutdown_cleanly() {
-            let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+            let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
             let exporter = InMemorySpanExporter::default();
             let provider = SdkTracerProvider::builder()
                 .with_simple_exporter(exporter.clone())
@@ -392,8 +392,10 @@ mod tests {
             );
             let _guard = tracing::subscriber::set_default(subscriber);
 
-            let mut config = MemorySystemConfig::default();
-            config.backend = "noop".to_owned();
+            let config = MemorySystemConfig {
+                backend: "noop".to_owned(),
+                ..MemorySystemConfig::default()
+            };
             let backend = MemoryRegistry::new().build(&config).unwrap();
             backend.health_check().await.unwrap();
             backend

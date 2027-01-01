@@ -294,16 +294,17 @@ mod tests {
     use crate::memory::{MemoryCategory, MemoryEntry, MemoryQuery, config::MemorySystemConfig};
 
     fn config() -> MemorySystemConfig {
-        let mut config = MemorySystemConfig::default();
-        config.storage_dir = std::env::temp_dir().join(format!(
-            "naive-memory-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        config
+        MemorySystemConfig {
+            storage_dir: std::env::temp_dir().join(format!(
+                "naive-memory-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            ..MemorySystemConfig::default()
+        }
     }
 
     fn entry(content: &str) -> MemoryEntry {

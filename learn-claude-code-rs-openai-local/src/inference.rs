@@ -1644,7 +1644,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_retry_after_429_yields_without_burning_attempts() {
-        let _lock = crate::test_telemetry::lock_test_subscriber();
+        let _lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1742,7 +1742,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_supports_tools_false_strips_tools_and_parses_toon_fallback() {
-        let _lock = crate::test_telemetry::lock_test_subscriber();
+        let _lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

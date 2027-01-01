@@ -597,8 +597,10 @@ mod tests {
         assert_eq!(legacy.max_pending_summaries, 7);
         let current: WorktreeBridgeConfig = ron::from_str("(max_pending_summaries: 9)").unwrap();
         assert_eq!(current.max_pending_summaries, 9);
-        let mut config = WorktreeBridgeConfig::default();
-        config.max_pending_summaries = 0;
+        let config = WorktreeBridgeConfig {
+            max_pending_summaries: 0,
+            ..WorktreeBridgeConfig::default()
+        };
         assert!(config.validate().is_err());
     }
 
@@ -813,7 +815,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_bridge_publish_emits_exported_span() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
@@ -965,8 +967,10 @@ mod tests {
         git(&["add", "README"]);
         git(&["-c", "commit.gpgsign=false", "commit", "-qm", "initial"]);
 
-        let mut task_config = TaskSystemConfig::default();
-        task_config.storage_dir = root.join("tasks");
+        let task_config = TaskSystemConfig {
+            storage_dir: root.join("tasks"),
+            ..TaskSystemConfig::default()
+        };
         let tasks = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
         let task = tasks
             .create_task(TaskCreateInput {
@@ -994,8 +998,10 @@ mod tests {
             .unwrap();
 
         let hooks = Arc::new(HookDispatcher::disabled());
-        let mut team_config = TeamSystemConfig::default();
-        team_config.backend = crate::teams::TransportBackend::Mqtt;
+        let team_config = TeamSystemConfig {
+            backend: crate::teams::TransportBackend::Mqtt,
+            ..TeamSystemConfig::default()
+        };
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let transport = Arc::new(HeldPublishTransport {

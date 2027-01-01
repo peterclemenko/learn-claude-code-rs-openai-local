@@ -133,12 +133,12 @@ pub enum EdgeCondition {
 }
 
 pub fn edge_is_unlocked(condition: EdgeCondition, artifact: &EdgeArtifact) -> bool {
-    match (condition, artifact) {
+    matches!(
+        (condition, artifact),
         (EdgeCondition::OnSuccess, EdgeArtifact::Ok { .. })
-        | (EdgeCondition::OnError, EdgeArtifact::Error { .. }) => true,
-        (EdgeCondition::Unguarded, _) => true,
-        _ => false,
-    }
+            | (EdgeCondition::OnError, EdgeArtifact::Error { .. })
+            | (EdgeCondition::Unguarded, _)
+    )
 }
 
 pub fn epoch_is_current(expected: u64, received: u64) -> bool {
@@ -174,6 +174,14 @@ pub struct SessionState {
     pending: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
     next_turn: Arc<AtomicU64>,
 }
+
+type EnqueueSuccess = (
+    String,
+    oneshot::Receiver<std::result::Result<TurnResult, String>>,
+);
+
+type EnqueueResult =
+    std::result::Result<EnqueueSuccess, Box<mpsc::error::TrySendError<QueuedTurn>>>;
 
 impl SessionState {
     fn new(cwd: PathBuf, agent: Arc<HarnessAgent>, session_id: SessionId, epoch: u64) -> Self {
@@ -263,13 +271,7 @@ impl SessionState {
         prompt: String,
         trace_headers: TraceHeaders,
         status: mpsc::UnboundedSender<TurnStatus>,
-    ) -> std::result::Result<
-        (
-            String,
-            oneshot::Receiver<std::result::Result<TurnResult, String>>,
-        ),
-        mpsc::error::TrySendError<QueuedTurn>,
-    > {
+    ) -> EnqueueResult {
         let sequence = self.next_turn.fetch_add(1, Ordering::Relaxed);
         let turn_id = format!("{}-{sequence}", self.epoch);
         let cancellation = CancellationToken::new();
@@ -289,7 +291,7 @@ impl SessionState {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&turn_id);
             }
-            return Err(error);
+            return Err(Box::new(error));
         }
         Ok((turn_id, receiver))
     }
@@ -452,7 +454,7 @@ async fn run_turn(
             }
         }
     };
-    let work = TURN_CONTEXT
+    TURN_CONTEXT
         .scope(turn_context, task.with_context(context))
         .instrument(tracing::info_span!(
             "swarm.node.turn",
@@ -460,8 +462,7 @@ async fn run_turn(
             turn_id = %turn.turn_id,
             epoch
         ))
-        .await;
-    work
+        .await
 }
 
 fn trace_meta(headers: Option<TraceHeaders>) -> agent_client_protocol::v1::schema::Meta {
@@ -594,24 +595,26 @@ pub async fn serve_stdio(agent: Arc<HarnessAgent>) -> agent_client_protocol::Res
                     let (status_tx, mut status_rx) = mpsc::unbounded_channel();
                     let (turn_id, receiver) = match state.enqueue(prompt, trace_headers.clone(), status_tx.clone()) {
                         Ok(queued) => queued,
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            let _ = connection.send_notification(
-                                SessionNotification::new(
-                                    request.session_id.clone(),
-                                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                        ContentBlock::from(format!(
-                                            "dropped turn: queue_depth={}",
-                                            state.queue_depth()
+                        Err(error) => match *error {
+                            mpsc::error::TrySendError::Full(_) => {
+                                let _ = connection.send_notification(
+                                    SessionNotification::new(
+                                        request.session_id.clone(),
+                                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                            ContentBlock::from(format!(
+                                                "dropped turn: queue_depth={}",
+                                                state.queue_depth()
+                                            )),
                                         )),
-                                    )),
-                                )
-                                .meta(trace_meta(Some(trace_headers))),
-                            );
-                            return responder.respond_with_result(Err(AcpError::new(-32004, "ACP session is busy; prompt queue is full")));
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            return responder.respond_with_result(Err(AcpError::internal_error()));
-                        }
+                                    )
+                                    .meta(trace_meta(Some(trace_headers))),
+                                );
+                                return responder.respond_with_result(Err(AcpError::new(-32004, "ACP session is busy; prompt queue is full")));
+                            }
+                            mpsc::error::TrySendError::Closed(_) => {
+                                return responder.respond_with_result(Err(AcpError::internal_error()));
+                            }
+                        },
                     };
                     let _ = status_tx.send(TurnStatus {
                         label: format!("queued queue_depth={}", state.queue_depth()),
@@ -857,8 +860,10 @@ mod tests {
             &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
         );
 
-        let mut task_config = TaskSystemConfig::default();
-        task_config.storage_dir = root.join("tasks");
+        let task_config = TaskSystemConfig {
+            storage_dir: root.join("tasks"),
+            ..TaskSystemConfig::default()
+        };
         let tasks: Arc<dyn TaskBackend> = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
         let task = tasks
             .create_task(TaskCreateInput {

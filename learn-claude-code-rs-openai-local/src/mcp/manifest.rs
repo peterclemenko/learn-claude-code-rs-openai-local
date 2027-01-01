@@ -7,17 +7,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum McpRisk {
     Read,
     Write,
+    #[default]
     High,
-}
-
-impl Default for McpRisk {
-    fn default() -> Self {
-        Self::High
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

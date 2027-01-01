@@ -12,19 +12,14 @@ use super::{
     runner::{HookContext, HookResponse, HookRunner},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum HookDecision {
+    #[default]
     Allow,
     Deny,
     Modify,
     Noop,
     Error,
-}
-
-impl Default for HookDecision {
-    fn default() -> Self {
-        Self::Allow
-    }
 }
 
 impl HookDecision {
@@ -287,12 +282,10 @@ impl HookDispatcher {
                 }
             };
 
-            if decision == HookDecision::Deny
-                || decision == HookDecision::Error && aggregate.decision != HookDecision::Deny
-            {
-                aggregate.decision = decision;
-            } else if aggregate.decision == HookDecision::Allow
-                && (decision == HookDecision::Modify || decision == HookDecision::Noop)
+            if (decision == HookDecision::Deny
+                || decision == HookDecision::Error && aggregate.decision != HookDecision::Deny)
+                || (aggregate.decision == HookDecision::Allow
+                    && (decision == HookDecision::Modify || decision == HookDecision::Noop))
             {
                 aggregate.decision = decision;
             }
@@ -610,8 +603,10 @@ mod otel_hook_tests {
         );
 
         let directory = tempfile::tempdir().unwrap();
-        let mut task_config = crate::tasks::TaskSystemConfig::default();
-        task_config.storage_dir = directory.path().join("tasks");
+        let task_config = crate::tasks::TaskSystemConfig {
+            storage_dir: directory.path().join("tasks"),
+            ..crate::tasks::TaskSystemConfig::default()
+        };
         let raw_backend = Arc::new(crate::tasks::NaiveTaskSystem::open(&task_config).unwrap());
         let backend: Arc<dyn crate::tasks::TaskBackend> =
             crate::tasks::hooked_backend(raw_backend, Arc::clone(&hooks));
@@ -680,7 +675,7 @@ mod otel_hook_tests {
 
     #[tokio::test]
     async fn otel_pre_tool_dispatch_records_allow_block_and_modify() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let (exporter, provider) = exporter_provider();
         let dispatch = |response: serde_json::Value, stderr: &str| {
             let response = response.to_string();
@@ -749,7 +744,7 @@ mod otel_hook_tests {
 
     #[tokio::test]
     async fn otel_external_hook_records_exit_status_and_captured_streams() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let (exporter, provider) = exporter_provider();
         let response = r#"{"decision":"deny","reason":"nonzero exit"}"#;
         let script =
@@ -792,7 +787,7 @@ mod otel_hook_tests {
 
     #[tokio::test]
     async fn otel_external_hook_records_timeout() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let (exporter, provider) = exporter_provider();
         let mut timed_rule = rule(
             HookEvent::PreToolUse,
@@ -833,7 +828,7 @@ mod otel_hook_tests {
 
     #[tokio::test]
     async fn otel_post_tool_use_records_external_hook_and_reminder() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let (exporter, provider) = exporter_provider();
         let dispatcher = HookDispatcher::from_config(HookConfig {
             rules: vec![rule(

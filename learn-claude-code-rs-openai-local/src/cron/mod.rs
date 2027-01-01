@@ -137,7 +137,7 @@ mod otel_cron_tests {
 
         fn clock(&self) -> Arc<CronClock> {
             let clock = self.clone();
-            Arc::new(move || clock.0.lock().unwrap().clone())
+            Arc::new(move || *clock.0.lock().unwrap())
         }
     }
 
@@ -241,8 +241,8 @@ mod otel_cron_tests {
                     )
                     .unwrap();
 
-                assert_eq!(scheduler.pause_job(&job.id).unwrap().enabled, false);
-                assert_eq!(scheduler.resume_job(&job.id).unwrap().enabled, true);
+                assert!(!scheduler.pause_job(&job.id).unwrap().enabled);
+                assert!(scheduler.resume_job(&job.id).unwrap().enabled);
                 let notification = scheduler.trigger_now(&job.id).await.unwrap();
                 assert_eq!(notification.status, "completed");
                 assert_eq!(scheduler.drain_notifications().unwrap().len(), 1);
@@ -294,10 +294,10 @@ mod otel_cron_tests {
                 assert!(a.is_ok() && b.is_ok());
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-                if let Ok(mut state) = scheduler.inner.state.lock() {
-                    if let Some(job) = state.jobs.get_mut("overlap") {
-                        job.next_run_at = Some(rfc3339(Utc::now() - chrono::Duration::seconds(10)));
-                    }
+                if let Ok(mut state) = scheduler.inner.state.lock()
+                    && let Some(job) = state.jobs.get_mut("overlap")
+                {
+                    job.next_run_at = Some(rfc3339(Utc::now() - chrono::Duration::seconds(10)));
                 }
                 scheduler.tick().await.unwrap();
                 let notifications = scheduler.drain_notifications().unwrap();
@@ -358,9 +358,7 @@ mod otel_cron_tests {
                     assert_eq!(job.run_count, u64::try_from(expected_runs).unwrap());
                     if policy == MisfirePolicy::Skip {
                         assert_eq!(job.misfire_count, 1);
-                        assert!(
-                            job.next_run_at.unwrap() > rfc3339(clock.0.lock().unwrap().clone())
-                        );
+                        assert!(job.next_run_at.unwrap() > rfc3339(*clock.0.lock().unwrap()));
                     } else {
                         assert_eq!(job.misfire_count, 0);
                     }
@@ -612,7 +610,7 @@ mod otel_cron_tests {
                     .unwrap();
                 scheduler.trigger_now("once").await.unwrap();
                 let one_shot = scheduler.get_job("once").unwrap().unwrap();
-                assert_eq!(one_shot.enabled, false);
+                assert!(!one_shot.enabled);
                 assert_eq!(one_shot.next_run_at, None);
                 assert_eq!(one_shot.run_count, 1);
 
@@ -1056,13 +1054,12 @@ impl CronScheduler {
                 CronJob::from_starter(starter, config.default_timeout_secs, now)?,
             );
         }
-        if config.persist_state_path.exists() {
-            if let Ok(contents) = std::fs::read_to_string(&config.persist_state_path) {
-                if let Ok(saved) = ron::from_str::<CronState>(&contents) {
-                    for (id, job) in saved.jobs {
-                        jobs.insert(id, job);
-                    }
-                }
+        if config.persist_state_path.exists()
+            && let Ok(contents) = std::fs::read_to_string(&config.persist_state_path)
+            && let Ok(saved) = ron::from_str::<CronState>(&contents)
+        {
+            for (id, job) in saved.jobs {
+                jobs.insert(id, job);
             }
         }
         let inner = Arc::new(CronSchedulerInner {
@@ -1096,6 +1093,7 @@ impl CronScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "cron.create_job", skip(self, action))]
     pub fn create_job(
         &self,
@@ -1109,8 +1107,6 @@ impl CronScheduler {
     ) -> Result<CronJob> {
         schedule.validate()?;
         action.validate()?;
-        let id = id;
-        let name = name;
         if id.trim().is_empty() || name.trim().is_empty() {
             bail!("Cron job id and name must not be empty");
         }
@@ -1157,6 +1153,7 @@ impl CronScheduler {
     }
 
     /// Updates an existing schedule while preserving runtime run counters.
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "cron.update_job", skip(self, schedule, action), fields(cron.job.id = %id))]
     pub fn update_job(
         &self,
@@ -1562,19 +1559,18 @@ impl CronScheduler {
     }
 
     fn advance_after_run(&self, job: &CronJob, status: &str) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            if let Some(current) = state.jobs.get_mut(&job.id) {
-                current.last_run_status = status.to_owned();
-                let now = self.now();
-                current.last_run_at = Some(rfc3339(now));
-                current.run_count = current.run_count.saturating_add(1);
-                if matches!(current.schedule, ScheduleSpec::OneShot { .. }) {
-                    current.enabled = false;
-                    current.next_run_at = None;
-                } else {
-                    current.next_run_at =
-                        current.schedule.next_after(now).ok().flatten().map(rfc3339);
-                }
+        if let Ok(mut state) = self.inner.state.lock()
+            && let Some(current) = state.jobs.get_mut(&job.id)
+        {
+            current.last_run_status = status.to_owned();
+            let now = self.now();
+            current.last_run_at = Some(rfc3339(now));
+            current.run_count = current.run_count.saturating_add(1);
+            if matches!(current.schedule, ScheduleSpec::OneShot { .. }) {
+                current.enabled = false;
+                current.next_run_at = None;
+            } else {
+                current.next_run_at = current.schedule.next_after(now).ok().flatten().map(rfc3339);
             }
         }
         self.persist_state();
@@ -1598,17 +1594,17 @@ impl CronScheduler {
     }
 
     fn persist_state(&self) {
-        if let Ok(state) = self.inner.state.lock() {
-            if let Ok(contents) = ron::ser::to_string(&*state) {
-                let _ = std::fs::create_dir_all(
-                    self.inner
-                        .config
-                        .persist_state_path
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new(".")),
-                );
-                let _ = std::fs::write(&self.inner.config.persist_state_path, contents);
-            }
+        if let Ok(state) = self.inner.state.lock()
+            && let Ok(contents) = ron::ser::to_string(&*state)
+        {
+            let _ = std::fs::create_dir_all(
+                self.inner
+                    .config
+                    .persist_state_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            );
+            let _ = std::fs::write(&self.inner.config.persist_state_path, contents);
         }
     }
 

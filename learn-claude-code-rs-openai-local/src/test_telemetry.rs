@@ -3,7 +3,7 @@ use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::Path,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::OnceLock,
     time::Instant,
 };
 
@@ -21,12 +21,14 @@ struct TestTelemetry {
 static TEST_TELEMETRY: OnceLock<std::result::Result<TestTelemetry, String>> = OnceLock::new();
 static TEST_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
-static TEST_SUBSCRIBER_LOCK: Mutex<()> = Mutex::new(());
+static TEST_SUBSCRIBER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) fn lock_test_subscriber() -> MutexGuard<'static, ()> {
-    TEST_SUBSCRIBER_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn lock_test_subscriber() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_SUBSCRIBER_LOCK.blocking_lock()
+}
+
+pub(crate) async fn lock_test_subscriber_async() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_SUBSCRIBER_LOCK.lock().await
 }
 
 pub(crate) fn run_test_case(name: &'static str, test: impl FnOnce()) {

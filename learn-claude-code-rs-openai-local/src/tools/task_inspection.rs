@@ -295,10 +295,7 @@ impl super::ToonTool for TaskInspectionTool {
         let mut task_id = String::new();
         let mut task_status = String::new();
         let result = match self.operation {
-            InspectionOperation::Check => self
-                .check_tasks(payload)
-                .await
-                .map(|(output, count)| (output, count)),
+            InspectionOperation::Check => self.check_tasks(payload).await,
             InspectionOperation::Inspect => {
                 let parsed = self.parse::<InspectTaskRequest>(payload);
                 match parsed {
@@ -677,7 +674,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_task_inspection_uses_permissions_hooks_and_emits_span() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let permissions_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()

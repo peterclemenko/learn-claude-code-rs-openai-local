@@ -114,6 +114,13 @@ impl crate::cron::CronJobExecutor for ToolRegistry {
     }
 }
 
+#[cfg(test)]
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolRegistry {
     #[cfg(test)]
     pub fn new() -> Self {
@@ -803,7 +810,7 @@ impl ToolRegistry {
             )
             .await;
 
-        let mut output = toon_table("tool_error", &["error"], &[message.clone()]);
+        let mut output = toon_table("tool_error", &["error"], std::slice::from_ref(&message));
         output.push('\n');
         output.push_str(&context_toon);
         let post_hook = self
@@ -1408,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_emits_tool_usage_in_a_tracing_span() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captured)));
         let dispatch = tracing::Dispatch::new(subscriber);

@@ -594,10 +594,10 @@ fn creates_dependency_cycle(records: &[TaskRecord], id: &str, dependency: &str) 
         if current == id {
             return true;
         }
-        if visited.insert(current) {
-            if let Some(task) = records.iter().find(|task| task.id == current) {
-                pending.extend(task.blocked_by.iter().map(String::as_str));
-            }
+        if visited.insert(current)
+            && let Some(task) = records.iter().find(|task| task.id == current)
+        {
+            pending.extend(task.blocked_by.iter().map(String::as_str));
         }
     }
     false
@@ -671,9 +671,9 @@ mod tests {
         ))
     }
 
-    fn open(path: &PathBuf) -> NaiveTaskSystem {
+    fn open(path: &std::path::Path) -> NaiveTaskSystem {
         NaiveTaskSystem::open(&TaskSystemConfig {
-            storage_dir: path.clone(),
+            storage_dir: path.to_path_buf(),
             ..TaskSystemConfig::default()
         })
         .unwrap()
@@ -705,7 +705,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .blocks,
-            [blocked.id.clone()]
+            std::slice::from_ref(&blocked.id)
         );
         first
             .update_task(
@@ -811,7 +811,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_task_operations_export_backend_operation_and_outcome_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

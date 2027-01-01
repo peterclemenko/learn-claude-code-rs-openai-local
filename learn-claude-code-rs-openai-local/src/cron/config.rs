@@ -8,32 +8,22 @@ use serde::{Deserialize, Serialize};
 use super::{CronAction, ScheduleSpec};
 
 /// Misfire behavior used when a scheduled deadline was reached after a tick.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum MisfirePolicy {
+    #[default]
     Skip,
     RunOnce,
     CatchUpBounded,
 }
 
-impl Default for MisfirePolicy {
-    fn default() -> Self {
-        Self::Skip
-    }
-}
-
 /// Behavior when a job is triggered while it is already running or capacity is full.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum OverlapPolicy {
     /// Record an overlapping trigger as skipped.
+    #[default]
     Skip,
     /// Retain one pending trigger per job until a worker slot is available.
     Queue,
-}
-
-impl Default for OverlapPolicy {
-    fn default() -> Self {
-        Self::Skip
-    }
 }
 
 /// A predefined cron job loaded from `config/cron.ron`.

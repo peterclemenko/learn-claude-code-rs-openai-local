@@ -215,7 +215,7 @@ impl RecoveryAction {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ErrorRecoveryEngine {
     config: ErrorRecoveryConfig,
 }
@@ -339,14 +339,6 @@ impl ErrorRecoveryEngine {
                 "Error recovery transition completed"
             ),
             _ => {}
-        }
-    }
-}
-
-impl Default for ErrorRecoveryEngine {
-    fn default() -> Self {
-        Self {
-            config: ErrorRecoveryConfig::default(),
         }
     }
 }
@@ -542,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_recovery_diagnostics_are_dispatched_with_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
@@ -672,7 +664,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn otel_retries_requery_permissions_and_hooks_can_read_backend_without_deadlock() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
@@ -681,8 +673,10 @@ mod tests {
             tracing_opentelemetry::layer().with_tracer(provider.tracer("otel-recovery-reentrant")),
         );
         let directory = tempfile::tempdir().unwrap();
-        let mut task_config = TaskSystemConfig::default();
-        task_config.storage_dir = directory.path().join("tasks");
+        let task_config = TaskSystemConfig {
+            storage_dir: directory.path().join("tasks"),
+            ..TaskSystemConfig::default()
+        };
         let raw_backend = Arc::new(NaiveTaskSystem::open(&task_config).unwrap());
         let permissions = Arc::new(Mutex::new(PermissionManager::allow_all_for_tests()));
         permissions

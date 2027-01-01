@@ -336,10 +336,9 @@ pub trait TaskBackend: Send + Sync {
                     .required_role
                     .as_deref()
                     .is_none_or(|required| required == role)
+                && let Some(claimed) = self.claim_task(&task.id, agent_id, role, "auto").await?
             {
-                if let Some(claimed) = self.claim_task(&task.id, agent_id, role, "auto").await? {
-                    return Ok(Some(claimed));
-                }
+                return Ok(Some(claimed));
             }
         }
         Ok(None)
@@ -447,6 +446,7 @@ impl HookedTaskBackend {
             task.outcome = outcome
         )
     )]
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_lifecycle_event(
         &self,
         event: HookEvent,
@@ -731,37 +731,35 @@ impl TaskBackend for HookedTaskBackend {
                 return Err(failure);
             }
         };
-        if deleted {
-            if let Some(task) = previous.as_ref() {
-                self.dispatch_task_event(HookEvent::TaskDeleted, "task_delete", task)
-                    .await;
-                for (dependent_id, before) in dependent_snapshots {
-                    match self.inner.get_task(&dependent_id).await {
-                        Ok(Some(dependent)) => {
-                            if before
-                                .as_ref()
-                                .is_some_and(|before| before.status != dependent.status)
-                            {
-                                self.dispatch_task_event(
-                                    HookEvent::TaskStatusChanged,
-                                    "task_delete",
-                                    &dependent,
-                                )
-                                .await;
-                            }
-                            if !dependent
-                                .blocked_by
-                                .iter()
-                                .any(|blocked_by| blocked_by == id)
-                            {
-                                self.dispatch_unblocked("task_delete", &dependent, id).await;
-                            }
+        if deleted && let Some(task) = previous.as_ref() {
+            self.dispatch_task_event(HookEvent::TaskDeleted, "task_delete", task)
+                .await;
+            for (dependent_id, before) in dependent_snapshots {
+                match self.inner.get_task(&dependent_id).await {
+                    Ok(Some(dependent)) => {
+                        if before
+                            .as_ref()
+                            .is_some_and(|before| before.status != dependent.status)
+                        {
+                            self.dispatch_task_event(
+                                HookEvent::TaskStatusChanged,
+                                "task_delete",
+                                &dependent,
+                            )
+                            .await;
                         }
-                        Ok(_) => {}
-                        Err(failure) => {
-                            self.dispatch_error("task_get", &dependent_id, &failure)
-                                .await;
+                        if !dependent
+                            .blocked_by
+                            .iter()
+                            .any(|blocked_by| blocked_by == id)
+                        {
+                            self.dispatch_unblocked("task_delete", &dependent, id).await;
                         }
+                    }
+                    Ok(_) => {}
+                    Err(failure) => {
+                        self.dispatch_error("task_get", &dependent_id, &failure)
+                            .await;
                     }
                 }
             }
@@ -1228,7 +1226,7 @@ mod hook_tests {
 
     #[tokio::test]
     async fn otel_task_lifecycle_hook_records_task_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

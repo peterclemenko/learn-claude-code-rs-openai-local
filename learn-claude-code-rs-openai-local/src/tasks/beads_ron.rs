@@ -662,7 +662,7 @@ impl TaskBackend for BeadsRonTaskSystem {
                             .iter()
                             .any(|ready_bead| ready_bead.task.id == bead.task.id)
                 })
-                .map(|bead| task_item(bead))
+                .map(task_item)
                 .collect::<Vec<_>>();
             sort_tasks_by_priority_and_creation(&mut tasks);
             let limit = filter.limit.unwrap_or(self.list_limit);
@@ -863,15 +863,14 @@ pub fn validate_beads_options(config: &TaskSystemConfig) -> Result<()> {
     if let Some(file_name) = config.backend_options.get("store_file") {
         validate_plain_file_name(file_name)?;
     }
-    if let Some(prefix) = config.backend_options.get("id_prefix") {
-        if prefix.is_empty()
+    if let Some(prefix) = config.backend_options.get("id_prefix")
+        && (prefix.is_empty()
             || prefix.len() > 12
             || !prefix
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            bail!("Beads id_prefix must be 1..=12 ASCII letters, digits, or hyphens");
-        }
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    {
+        bail!("Beads id_prefix must be 1..=12 ASCII letters, digits, or hyphens");
     }
     parse_bool_option(config, "auto_unblock", true)?;
     parse_bool_option(config, "ready_only_default", false)?;
@@ -1763,7 +1762,7 @@ mod tests {
 
     #[tokio::test]
     async fn otel_beads_ron_operations_record_ready_frontier_attributes() {
-        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber();
+        let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
