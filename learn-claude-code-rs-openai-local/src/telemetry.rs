@@ -6,6 +6,7 @@ use opentelemetry::{
     logs::{AnyValue, LogRecord as _, Logger, LoggerProvider as _, Severity},
     trace::{TraceContextExt as _, TracerProvider as _},
 };
+#[cfg(feature = "otel-otlp")]
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{
     Resource,
@@ -113,6 +114,7 @@ fn build_resource(service_name: &str) -> Resource {
         .build()
 }
 
+#[cfg(feature = "otel-otlp")]
 fn build_otlp_providers(
     endpoint: &str,
     service_name: &str,
@@ -303,10 +305,30 @@ pub fn init_telemetry(
         .unwrap_or_else(|_| fallback_endpoint.to_owned());
     let service_name =
         std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| service_name.to_owned());
-    let (tracer_provider, logger_provider, meter_provider) =
-        build_otlp_providers(&endpoint, &service_name)?;
-    let tracer = tracer_provider.tracer(service_name.clone());
-    let log_layer = OtelLogLayer::new(&logger_provider, &service_name);
+    #[cfg(feature = "otel-otlp")]
+    let (tracer_provider, logger_provider, meter_provider) = {
+        let (tp, lp, mp) = build_otlp_providers(&endpoint, &service_name)?;
+        (Some(tp), Some(lp), Some(mp))
+    };
+    #[cfg(not(feature = "otel-otlp"))]
+    let (tracer_provider, logger_provider, meter_provider) = {
+        let resource = build_resource(&service_name);
+        let tp = SdkTracerProvider::builder().with_resource(resource).build();
+        global::set_tracer_provider(tp.clone());
+        (
+            Some(tp),
+            None::<SdkLoggerProvider>,
+            None::<SdkMeterProvider>,
+        )
+    };
+
+    let tracer = tracer_provider
+        .as_ref()
+        .expect("tracer provider initialized")
+        .tracer(service_name.clone());
+    let log_layer = logger_provider
+        .as_ref()
+        .map(|lp| OtelLogLayer::new(lp, &service_name));
 
     if stderr_logs {
         tracing_subscriber::registry()
@@ -330,10 +352,12 @@ pub fn init_telemetry(
             .try_init()
             .context("Failed to initialize OpenTelemetry tracing subscriber")?;
     }
+    #[cfg(not(feature = "otel-otlp"))]
+    let _ = &endpoint;
     Ok(TelemetryProvider {
-        tracer_provider: Some(tracer_provider),
-        logger_provider: Some(logger_provider),
-        meter_provider: Some(meter_provider),
+        tracer_provider,
+        logger_provider,
+        meter_provider,
     })
 }
 
@@ -348,6 +372,7 @@ pub fn init_telemetry(
 ///
 /// # Errors
 /// Returns an error if an OTLP exporter cannot be built or the global subscriber is already set.
+#[cfg(feature = "otel-otlp")]
 pub fn init_otlp_for_test(endpoint: &str, service_name: &str) -> Result<TelemetryProvider> {
     let (tracer_provider, logger_provider, meter_provider) =
         build_otlp_providers(endpoint, service_name)?;
@@ -363,6 +388,11 @@ pub fn init_otlp_for_test(endpoint: &str, service_name: &str) -> Result<Telemetr
         logger_provider: Some(logger_provider),
         meter_provider: Some(meter_provider),
     })
+}
+
+#[cfg(not(feature = "otel-otlp"))]
+pub fn init_otlp_for_test(_endpoint: &str, _service_name: &str) -> Result<TelemetryProvider> {
+    anyhow::bail!("init_otlp_for_test requires the 'otel-otlp' Cargo feature")
 }
 
 /// Emits an instrumented probe span, structured OTLP log event, and OTLP metric counter

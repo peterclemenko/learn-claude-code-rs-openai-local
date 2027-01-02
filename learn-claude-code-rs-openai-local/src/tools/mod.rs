@@ -1,15 +1,20 @@
+#[cfg(feature = "process-tools")]
 mod background;
+#[cfg(feature = "process-tools")]
 mod bash;
 mod cron;
 mod file;
 mod memory;
 pub mod shell_config;
+#[cfg(feature = "process-tools")]
 pub mod shell_exec;
 mod system_prompt;
 mod task_inspection;
 mod tasks;
 mod todo;
+#[cfg(feature = "process-tools")]
 mod worktree;
+#[cfg(feature = "process-tools")]
 pub use worktree::WorktreeTool;
 
 use std::{
@@ -18,16 +23,19 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result};
+#[cfg(feature = "mcp")]
+use anyhow::Context;
+use anyhow::Result;
 use async_openai::types::chat::{ChatCompletionTool, ChatCompletionTools, FunctionObject};
 use async_trait::async_trait;
 use s20_tool_refactor::{ToolContext, ToolOutcome, ToolRisk, ToolSource};
 use tracing::{Instrument, info, instrument};
 
+#[cfg(feature = "mcp")]
+use crate::mcp::{McpRisk, McpToolRouter, RegisteredMcpTool, normalized_call_toon};
 use crate::{
     error_recovery::{ErrorKind, ErrorRecoveryEngine, RecoveryAction},
     hooks::{HookContext, HookDecision, HookDispatcher, HookEvent},
-    mcp::{McpRisk, McpToolRouter, RegisteredMcpTool, normalized_call_toon},
     permission::{PermissionBehavior, PermissionManager},
     types::toon_table,
 };
@@ -35,13 +43,17 @@ use crate::{
 /// Unified router alias for native and `s19` MCP tool dispatch.
 pub type ToolRouter = ToolRegistry;
 
+#[cfg(feature = "process-tools")]
 pub(crate) use background::BackgroundTool;
+#[cfg(feature = "process-tools")]
 pub use bash::BashTool;
 pub(crate) use cron::{GetCronTool, ListCronTool, ManageCronTool, ScheduleCronTool};
 pub use file::{EditFileTool, ReadFileTool, WriteFileTool};
 pub use memory::MemoryTool;
 pub use shell_config::{ShellConfig, ShellKind};
+#[cfg(feature = "process-tools")]
 pub(crate) use shell_exec::parse_shell_exec_input;
+#[cfg(feature = "process-tools")]
 pub use shell_exec::{ShellExecInput, ShellExecTool};
 pub use system_prompt::SelectSystemPromptTool;
 pub use task_inspection::TaskInspectionTool;
@@ -89,6 +101,7 @@ pub struct ToolRegistry {
     hooks: Arc<HookDispatcher>,
     recovery: Arc<ErrorRecoveryEngine>,
     failure_attempts: Mutex<BTreeMap<String, u32>>,
+    #[cfg(feature = "mcp")]
     mcp: Option<Arc<McpToolRouter>>,
     context: Arc<RwLock<ToolContext>>,
 }
@@ -135,6 +148,7 @@ impl ToolRegistry {
             hooks: Arc::new(HookDispatcher::disabled()),
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "mcp")]
             mcp: None,
             context: Arc::new(RwLock::new(ToolContext::default())),
         }
@@ -151,11 +165,13 @@ impl ToolRegistry {
             hooks,
             recovery,
             failure_attempts: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "mcp")]
             mcp: None,
             context: Arc::new(RwLock::new(ToolContext::default())),
         }
     }
 
+    #[cfg(feature = "mcp")]
     pub(crate) fn with_mcp(
         permissions: Arc<Mutex<PermissionManager>>,
         hooks: Arc<HookDispatcher>,
@@ -165,6 +181,11 @@ impl ToolRegistry {
         let mut registry = Self::with_permissions_and_hooks(permissions, hooks, recovery);
         registry.mcp = Some(mcp);
         registry
+    }
+
+    /// Registers a boxed/shared [`ToonTool`] instance in this registry.
+    pub fn register_arc(&mut self, tool: Arc<dyn ToonTool>) {
+        self.tools.insert(tool.name(), tool);
     }
 
     pub fn with_context(mut self, context: Arc<RwLock<ToolContext>>) -> Self {
@@ -208,6 +229,7 @@ impl ToolRegistry {
     }
 
     pub fn openai_tools(&self) -> Result<Vec<ChatCompletionTools>> {
+        #[allow(unused_mut)]
         let mut tools = self
             .tools
             .values()
@@ -227,6 +249,7 @@ impl ToolRegistry {
                 })
             })
             .collect::<Vec<_>>();
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp {
             tools.extend(mcp.openai_tools()?);
         }
@@ -234,6 +257,7 @@ impl ToolRegistry {
     }
 
     pub(crate) fn summary_toon(&self) -> Result<String> {
+        #[allow(unused_mut)]
         let mut rows = self
             .tools
             .values()
@@ -249,6 +273,7 @@ impl ToolRegistry {
                 )
             })
             .collect::<Vec<_>>();
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp {
             let mcp_rows = mcp.tools_summary_toon()?;
             if !mcp_rows.is_empty() {
@@ -259,10 +284,16 @@ impl ToolRegistry {
     }
 
     pub(crate) fn mcp_summary_toon(&self) -> Result<Option<String>> {
-        self.mcp.as_ref().map(|mcp| mcp.summary_toon()).transpose()
+        #[cfg(feature = "mcp")]
+        {
+            return self.mcp.as_ref().map(|mcp| mcp.summary_toon()).transpose();
+        }
+        #[cfg(not(feature = "mcp"))]
+        Ok(None)
     }
 
     pub(crate) async fn refresh_mcp_tools(&self) -> Result<()> {
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp {
             mcp.refresh_tools().await?;
         }
@@ -288,6 +319,7 @@ impl ToolRegistry {
         payload: &str,
         context: &ToolContext,
     ) -> Result<ToolExecution> {
+        #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp
             && let Some(registered) = mcp.get(name)?
         {
@@ -361,24 +393,34 @@ impl ToolRegistry {
         }
 
         let (allowed, denial_reason) = if let Some(permissions) = &self.permissions {
-            let mut permissions = permissions.lock().map_err(|error| {
-                anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
-            })?;
-            let (behavior, reason) =
-                permissions.check_with_risk(name, &effective_payload, tool.risk());
-            match behavior {
-                PermissionBehavior::Allow => (true, None),
-                PermissionBehavior::Deny => {
-                    info!(tool = name, reason = %reason, "Tool call denied by permission rules");
-                    (false, Some(reason))
-                }
-                PermissionBehavior::Ask => {
-                    let allowed = permissions.ask_user(name, &effective_payload)?;
-                    if !allowed {
-                        info!(tool = name, "Tool call denied by user");
+            let ask_handler = {
+                let permissions = permissions.lock().map_err(|error| {
+                    anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
+                })?;
+                let (behavior, reason) =
+                    permissions.check_with_risk(name, &effective_payload, tool.risk());
+                match behavior {
+                    PermissionBehavior::Allow => (true, None, None),
+                    PermissionBehavior::Deny => {
+                        info!(tool = name, reason = %reason, "Tool call denied by permission rules");
+                        (false, Some(reason), None)
                     }
-                    (allowed, (!allowed).then(|| "Denied by user".to_owned()))
+                    PermissionBehavior::Ask => (false, None, Some(permissions.handler())),
                 }
+            };
+            if let Some(handler) = ask_handler.2 {
+                let request = PermissionManager::build_request(name, &effective_payload);
+                let decision = handler.request_permission(request).await?;
+                let mut permissions = permissions.lock().map_err(|error| {
+                    anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
+                })?;
+                let allowed = permissions.record_decision(name, decision)?;
+                if !allowed {
+                    info!(tool = name, "Tool call denied by user");
+                }
+                (allowed, (!allowed).then(|| "Denied by user".to_owned()))
+            } else {
+                (ask_handler.0, ask_handler.1)
             }
         } else {
             (true, None)
@@ -534,6 +576,7 @@ impl ToolRegistry {
         Ok(ToolExecution { output, metrics })
     }
 
+    #[cfg(feature = "mcp")]
     async fn dispatch_mcp_with_metrics(
         &self,
         router: &McpToolRouter,
@@ -615,22 +658,33 @@ impl ToolRegistry {
         })
         .to_string();
         let (allowed, denial_reason) = if let Some(permissions) = &self.permissions {
-            let mut manager = permissions.lock().map_err(|error| {
-                anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
-            })?;
-            let (behavior, reason) = manager.check_mcp(
-                &registered.exposed_name,
-                &manager_payload,
-                registered.risk,
-                registered.server_is_approved(),
-            );
-            match behavior {
-                PermissionBehavior::Allow => (true, None),
-                PermissionBehavior::Deny => (false, Some(reason)),
-                PermissionBehavior::Ask => {
-                    let allowed = manager.ask_user(&registered.exposed_name, &manager_payload)?;
-                    (allowed, (!allowed).then_some("Denied by user".to_owned()))
+            let ask_handler = {
+                let manager = permissions.lock().map_err(|error| {
+                    anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
+                })?;
+                let (behavior, reason) = manager.check_mcp(
+                    &registered.exposed_name,
+                    &manager_payload,
+                    registered.risk,
+                    registered.server_is_approved(),
+                );
+                match behavior {
+                    PermissionBehavior::Allow => (true, None, None),
+                    PermissionBehavior::Deny => (false, Some(reason), None),
+                    PermissionBehavior::Ask => (false, None, Some(manager.handler())),
                 }
+            };
+            if let Some(handler) = ask_handler.2 {
+                let request =
+                    PermissionManager::build_request(&registered.exposed_name, &manager_payload);
+                let decision = handler.request_permission(request).await?;
+                let mut manager = permissions.lock().map_err(|error| {
+                    anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
+                })?;
+                let allowed = manager.record_decision(&registered.exposed_name, decision)?;
+                (allowed, (!allowed).then_some("Denied by user".to_owned()))
+            } else {
+                (ask_handler.0, ask_handler.1)
             }
         } else {
             (
@@ -730,6 +784,7 @@ impl ToolRegistry {
         Ok(*attempt)
     }
 
+    #[cfg(feature = "mcp")]
     fn mcp_execution(
         name: &str,
         input: &str,
@@ -865,7 +920,7 @@ impl ToolRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "process-tools"))]
 mod tests {
     use std::{
         fmt::Write as _,
@@ -1515,7 +1570,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "process-tools", feature = "mcp"))]
 mod s20_tests {
     use std::{
         fs,

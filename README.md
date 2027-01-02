@@ -143,6 +143,7 @@ pre-commit run -a   # Run formatting and lint hooks
 
 ## Documentation
 
+- **Embedding Guide (Library Mode)**: [`docs/embedding.md`](./docs/embedding.md) — embedding `learn-claude-code-rs-openai-local` in desktop, mobile, and server apps with `--no-default-features`, `AgentBuilder`, `PermissionHandler`, `AgentEvent`, and [`examples/embedded_app.rs`](./learn-claude-code-rs-openai-local/examples/embedded_app.rs).
 - **Tool Guides**: [`docs/tools/toolguide.md`](./docs/tools/toolguide.md) — per-tool documentation for all agent tools (TOON/JSON inputs, outputs, permissions, and constraints).
 - **Design Docs**: [`docs/design/`](./docs/design/) — architecture notes covering ACP, agent teams, autonomous agents, background tasks, cron scheduling, error recovery, MCP plugins, `s20_tool_refactor`, system prompts, and worktree isolation.
 

@@ -25,6 +25,7 @@ pub mod bug_fix {
             test_harness::{mock_completion, run_case_test, run_case_test_scripted_with_workspace},
         };
 
+        #[cfg(feature = "process-tools")]
         #[tokio::test]
         async fn fix_add_overflow() {
             let (result, spans) =

@@ -1,3 +1,4 @@
+#[cfg(feature = "memory-stoolap")]
 mod mempalace_stoolap;
 mod naive_memory_system;
 
@@ -13,6 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, instrument};
 
+#[cfg(feature = "memory-stoolap")]
 pub use mempalace_stoolap::{MemPalaceStoolapMemory, MemoryEmbeddingProvider};
 pub use naive_memory_system::{NaiveMemorySystem, NoopMemoryBackend};
 pub use registry::{

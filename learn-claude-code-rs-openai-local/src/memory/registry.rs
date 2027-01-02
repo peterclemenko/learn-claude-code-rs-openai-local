@@ -6,9 +6,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use tracing::{error, info, instrument};
 
+#[cfg(feature = "memory-stoolap")]
+use super::MemPalaceStoolapMemory;
 use super::{
-    MemPalaceStoolapMemory, MemoryBackend, MemoryResult, NaiveMemorySystem, NoopMemoryBackend,
-    config::MemorySystemConfig, observed_backend,
+    MemoryBackend, MemoryResult, NaiveMemorySystem, NoopMemoryBackend, config::MemorySystemConfig,
+    observed_backend,
 };
 
 type BackendBuilder =
@@ -44,6 +46,7 @@ impl MemoryRegistry {
                 validate: Arc::new(|config| validate_backend_options(config, &["file_name"])),
             },
         );
+        #[cfg(feature = "memory-stoolap")]
         registry.builders.insert(
             "mempalace_stoolap".to_owned(),
             BackendRegistration {
@@ -349,10 +352,12 @@ mod tests {
     #[test]
     fn registry_lists_backend_ids_and_reports_unknown_backend_options() {
         let registry = MemoryRegistry::new();
-        assert_eq!(
-            registry.available_backends(),
-            ["mempalace_stoolap", "naive_memory_system", "noop"]
-        );
+        let expected: &[&str] = if cfg!(feature = "memory-stoolap") {
+            &["mempalace_stoolap", "naive_memory_system", "noop"]
+        } else {
+            &["naive_memory_system", "noop"]
+        };
+        assert_eq!(registry.available_backends(), expected);
 
         let mut config = MemorySystemConfig {
             backend: "noop".to_owned(),
@@ -377,7 +382,9 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(failure.contains("mempalace_stoolap"));
+        if cfg!(feature = "memory-stoolap") {
+            assert!(failure.contains("mempalace_stoolap"));
+        }
         assert!(failure.contains("naive_memory_system"));
         assert!(failure.contains("noop"));
     }

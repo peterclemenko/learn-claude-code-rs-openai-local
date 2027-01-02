@@ -548,6 +548,9 @@ mod tests {
         ];
 
         for (backend_name, contents) in configurations {
+            if backend_name == "mempalace_stoolap" && !cfg!(feature = "memory-stoolap") {
+                continue;
+            }
             let path = root.join(format!("memory-{backend_name}.ron"));
             fs::write(&path, contents).unwrap();
             let config = MemorySystemConfig::load(&path).unwrap();
@@ -577,7 +580,9 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(failure.contains("mempalace_stoolap"));
+        if cfg!(feature = "memory-stoolap") {
+            assert!(failure.contains("mempalace_stoolap"));
+        }
         assert!(failure.contains("naive_memory_system"));
         assert!(failure.contains("noop"));
         fs::remove_dir_all(root).unwrap();

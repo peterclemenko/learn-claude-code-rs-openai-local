@@ -441,6 +441,7 @@ mod otel_hook_tests {
     use opentelemetry::Value;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    #[cfg(feature = "mcp")]
     use rmcp::model::Tool;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
@@ -533,6 +534,7 @@ mod otel_hook_tests {
             .expect("timed-out external hook runner span")
     }
 
+    #[cfg(feature = "mcp")]
     struct DependencyQueryHook {
         backend: Arc<Mutex<Option<Arc<dyn crate::tasks::TaskBackend>>>>,
         router: Arc<Mutex<Option<Arc<crate::mcp::McpToolRouter>>>>,
@@ -540,6 +542,7 @@ mod otel_hook_tests {
         router_queries: Arc<AtomicUsize>,
     }
 
+    #[cfg(feature = "mcp")]
     #[async_trait]
     impl NativeHook for DependencyQueryHook {
         async fn execute(&self, context: HookContext) -> anyhow::Result<HookResponse> {
@@ -558,6 +561,7 @@ mod otel_hook_tests {
         }
     }
 
+    #[cfg(feature = "mcp")]
     fn dependency_query_rule(id: &str, event: HookEvent) -> HookRule {
         HookRule {
             id: id.to_owned(),
@@ -572,6 +576,7 @@ mod otel_hook_tests {
         }
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn otel_cross_cutting_hook_queries_do_not_deadlock_task_or_mcp_locks() {
         let exporter = InMemorySpanExporter::default();

@@ -6,34 +6,63 @@ license = { workspace = true }
 description = "A simple Rust project using Nix"
 authors = ["Peter Clemenko <aoi@protonmail.ch>"]
 
+[lib]
+name = "learn_claude_code_rs_openai_local"
+path = "src/lib.rs"
+
+[[bin]]
+name = "learn-claude-code-rs-openai-local"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [features]
-default = []
+default = ["full"]
+full = [
+    "cli",
+    "acp",
+    "process-tools",
+    "mcp-stdio",
+    "memory-stoolap",
+    "teams-nats",
+    "teams-mqtt",
+    "otel-otlp",
+]
+cli = ["dep:clap", "dep:inquire"]
+acp = ["dep:agent-client-protocol"]
+process-tools = []
+mcp = ["dep:rmcp"]
+mcp-stdio = ["mcp", "rmcp/transport-child-process"]
 mcp-streamable-http = [
+    "mcp",
     "rmcp/reqwest-tls-no-provider",
     "rmcp/transport-streamable-http-client-reqwest",
 ]
+memory-stoolap = ["dep:stoolap"]
+teams-nats = ["dep:async-nats"]
+teams-mqtt = ["dep:rumqttc"]
+otel-otlp = ["dep:opentelemetry-otlp"]
 
 [dependencies]
 anyhow = { workspace = true }
 async-openai = { workspace = true }
-async-nats.workspace = true
+async-nats = { workspace = true, optional = true }
 async-trait = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 cron = { workspace = true }
 derive_builder = { workspace = true }
 dotenvy = { workspace = true }
 fs4.workspace = true
-inquire = { workspace = true }
+inquire = { workspace = true, optional = true }
 opentelemetry.workspace = true
-opentelemetry-otlp = { workspace = true }
+opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 regex = { workspace = true }
 ron.workspace = true
 reqwest = { workspace = true }
-rumqttc.workspace = true
+rumqttc = { workspace = true, optional = true }
 rustls = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -50,13 +79,13 @@ tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true }
 walkdir = { workspace = true }
 wildmatch = { workspace = true }
-stoolap = { version = "0.5.0", default-features = false }
+stoolap = { version = "0.5.0", default-features = false, optional = true }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 s20_tool_refactor = { path = "../s20_tool_refactor" }
 s20_tool_refactor_macros = { path = "../s20_tool_refactor_macros" }
 thiserror = "2.0.21"
-agent-client-protocol = { version = "5.9.0", features = ["stdio"], default-features = false }
-rmcp = { version = "3.16.0", default-features = false, features = ["client", "transport-child-process"] }
+agent-client-protocol = { version = "5.9.0", features = ["stdio"], default-features = false, optional = true }
+rmcp = { version = "3.16.0", default-features = false, features = ["client"], optional = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

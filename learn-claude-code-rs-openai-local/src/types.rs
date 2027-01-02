@@ -113,6 +113,37 @@ pub struct AgentRonConfig {
     pub telemetry: TelemetryConfig,
 }
 
+impl AgentRonConfig {
+    /// Creates an in-memory [`AgentRonConfig`] with safe embedded defaults and no
+    /// filesystem dependencies.
+    ///
+    /// # Arguments
+    /// * `base_url` - OpenAI-compatible API base URL (e.g. `http://localhost:11434/v1`).
+    /// * `api_key` - API key or bearer token for the inference endpoint.
+    /// * `model` - Target model identifier.
+    pub fn minimal(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: "embedded-agent".to_owned(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            system_prompt: "You are a helpful AI assistant.".to_owned(),
+            active_prompt: None,
+            temperature: 0.2,
+            max_turns: 25,
+            allowed_tools: vec!["todo_write".to_owned(), "memory".to_owned()],
+            subagents: Vec::new(),
+            ollama_base_url: default_ollama_base_url(),
+            skills_dir: PathBuf::new(),
+            telemetry: TelemetryConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 pub struct SubagentConfig {
     pub name: String,

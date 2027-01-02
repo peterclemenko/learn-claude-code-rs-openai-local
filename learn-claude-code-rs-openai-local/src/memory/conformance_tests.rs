@@ -17,9 +17,11 @@ use tokio::task::JoinHandle;
 use tracing::{info, info_span};
 use tracing_subscriber::prelude::*;
 
+#[cfg(feature = "memory-stoolap")]
+use super::MemPalaceStoolapMemory;
 use super::{
-    MemPalaceStoolapMemory, MemoryBackend, MemoryCategory, MemoryEntry, MemoryQuery, MemoryRecord,
-    MemoryRegistry, NaiveMemorySystem, config::MemorySystemConfig,
+    MemoryBackend, MemoryCategory, MemoryEntry, MemoryQuery, MemoryRecord, MemoryRegistry,
+    NaiveMemorySystem, config::MemorySystemConfig,
 };
 
 static NEXT_TEMP_DIRECTORY: AtomicU64 = AtomicU64::new(1);
@@ -393,16 +395,20 @@ async fn memory_backend_conformance_suite_passes_for_builtin_and_custom_backends
     let reopened_naive = NaiveMemorySystem::open(&naive_config)?;
     assert_rehydrated(&reopened_naive, &naive_id, &naive_content).await?;
 
-    let palace_dir = TestDirectory::new("mempalace-conformance");
-    let palace_config_path =
-        palace_dir.write_config("mempalace_stoolap", palace_dir.path().join("palace-store"));
-    let palace_config = MemorySystemConfig::load(palace_config_path)?;
-    let palace = MemoryRegistry::new().build(&palace_config)?;
-    ensure!(palace.backend_name() == "mempalace_stoolap");
-    let (palace_id, palace_content) = run_backend_conformance_suite(Arc::clone(&palace)).await?;
-    drop(palace);
-    let reopened_palace = MemPalaceStoolapMemory::open(&palace_config)?;
-    assert_rehydrated(&reopened_palace, &palace_id, &palace_content).await?;
+    #[cfg(feature = "memory-stoolap")]
+    {
+        let palace_dir = TestDirectory::new("mempalace-conformance");
+        let palace_config_path =
+            palace_dir.write_config("mempalace_stoolap", palace_dir.path().join("palace-store"));
+        let palace_config = MemorySystemConfig::load(palace_config_path)?;
+        let palace = MemoryRegistry::new().build(&palace_config)?;
+        ensure!(palace.backend_name() == "mempalace_stoolap");
+        let (palace_id, palace_content) =
+            run_backend_conformance_suite(Arc::clone(&palace)).await?;
+        drop(palace);
+        let reopened_palace = MemPalaceStoolapMemory::open(&palace_config)?;
+        assert_rehydrated(&reopened_palace, &palace_id, &palace_content).await?;
+    }
 
     let custom_dir = TestDirectory::new("custom-conformance");
     let custom_config_path =
@@ -422,12 +428,17 @@ async fn memory_config_selects_naive_noop_and_custom_backends() -> Result<()> {
     let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
     let directory = TestDirectory::new("backend-selection");
     let registry = custom_registry();
-    for backend_name in [
-        "naive_memory_system",
-        "mempalace_stoolap",
-        "noop",
-        "test_custom",
-    ] {
+    let backends: &[&str] = if cfg!(feature = "memory-stoolap") {
+        &[
+            "naive_memory_system",
+            "mempalace_stoolap",
+            "noop",
+            "test_custom",
+        ]
+    } else {
+        &["naive_memory_system", "noop", "test_custom"]
+    };
+    for &backend_name in backends {
         let config_path = directory.write_config(
             backend_name,
             directory.path().join(format!("{backend_name}-store")),

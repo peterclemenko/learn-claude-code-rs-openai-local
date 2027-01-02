@@ -679,6 +679,7 @@ mod tests {
         assert_redacted_bridge_message(&bridge);
     }
 
+    #[cfg(feature = "teams-mqtt")]
     #[tokio::test]
     #[ignore = "requires a local Mosquitto broker; run just test-teams-brokers"]
     async fn mqtt_broker_integration_forwards_redacted_worktree_bridge_summary()
@@ -760,6 +761,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "teams-nats")]
     #[tokio::test]
     #[ignore = "requires a local NATS broker; run just test-teams-brokers"]
     async fn nats_broker_integration_forwards_redacted_worktree_bridge_summary()

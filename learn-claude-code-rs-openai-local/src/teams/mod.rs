@@ -219,7 +219,6 @@ impl TeamMessageSystem {
         Self::with_transport(config, hooks, permissions, Arc::new(NetworkTeamTransport))
     }
 
-    #[cfg(test)]
     pub(crate) fn new(
         config: TeamSystemConfig,
         hooks: Arc<HookDispatcher>,
@@ -798,6 +797,7 @@ pub(crate) fn current_trace_ids() -> (String, String, String) {
     (trace_id, span_id, correlation_id)
 }
 
+#[cfg(feature = "teams-mqtt")]
 #[tracing::instrument(
     name = "team.transport.mqtt.publish",
     skip(config, message),
@@ -887,6 +887,12 @@ async fn mqtt_publish(config: &MqttConfig, message: &TeamMessage) -> Result<()> 
     Ok(())
 }
 
+#[cfg(not(feature = "teams-mqtt"))]
+async fn mqtt_publish(_config: &MqttConfig, _message: &TeamMessage) -> Result<()> {
+    bail!("MQTT team transport requires the 'teams-mqtt' Cargo feature")
+}
+
+#[cfg(feature = "teams-nats")]
 #[tracing::instrument(
     name = "team.transport.nats.publish",
     skip(config, message),
@@ -964,6 +970,11 @@ async fn nats_publish(config: &NatsConfig, message: &TeamMessage) -> Result<()> 
     .context("Timed out publishing NATS team message")??;
     tracing::Span::current().record("msg.outcome", "published");
     Ok(())
+}
+
+#[cfg(not(feature = "teams-nats"))]
+async fn nats_publish(_config: &NatsConfig, _message: &TeamMessage) -> Result<()> {
+    bail!("NATS team transport requires the 'teams-nats' Cargo feature")
 }
 
 #[tracing::instrument(
@@ -1556,6 +1567,7 @@ mod tests {
         provider.shutdown().unwrap();
     }
 
+    #[cfg(feature = "teams-mqtt")]
     #[tokio::test]
     #[ignore = "requires a local Mosquitto broker; run just test-teams-brokers"]
     async fn mqtt_broker_integration_publishes_team_messages() -> Result<()> {
@@ -1634,6 +1646,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "teams-nats")]
     #[tokio::test]
     #[ignore = "requires a local NATS broker; run just test-teams-brokers"]
     async fn nats_broker_integration_publishes_team_messages() -> Result<()> {

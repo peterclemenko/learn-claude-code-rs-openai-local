@@ -1,13 +1,17 @@
-use std::{process::Stdio, sync::Arc, time::Duration};
+#[cfg(feature = "mcp-stdio")]
+use std::process::Stdio;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+#[cfg(feature = "mcp-stdio")]
+use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, Tool},
     service::RunningService,
-    transport::child_process::TokioChildProcess,
 };
+#[cfg(feature = "mcp-stdio")]
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -33,6 +37,7 @@ pub(crate) struct McpClient {
 }
 
 impl McpClient {
+    #[cfg(feature = "mcp-stdio")]
     pub(crate) async fn try_new(config: &McpServerConfig) -> Result<Self> {
         let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
         tokio::time::timeout(connect_timeout, async {

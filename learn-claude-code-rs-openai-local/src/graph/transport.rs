@@ -19,9 +19,10 @@ use s20_tool_refactor::ToolRisk;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, info, info_span, instrument};
 
+#[cfg(feature = "mcp")]
+use crate::mcp::McpToolRouter;
 use crate::{
     hooks::{HookContext, HookDecision, HookDispatcher, HookEvent},
-    mcp::McpToolRouter,
     permission::{PermissionBehavior, PermissionManager},
     teams::worktree::validate_lane_name,
     types::toon_table,
@@ -497,6 +498,7 @@ pub trait TransportBackend: Send + Sync {
 /// and MCP ([`McpToolRouter`]).
 pub struct LiveTransportBackend {
     http: reqwest::Client,
+    #[cfg(feature = "mcp")]
     mcp: Option<Arc<McpToolRouter>>,
 }
 
@@ -506,6 +508,7 @@ impl LiveTransportBackend {
     /// # Errors
     /// Returns an error if the pure-Rust `reqwest` client fails to initialize.
     #[allow(dead_code)]
+    #[cfg(feature = "mcp")]
     pub(crate) fn new(mcp: Option<Arc<McpToolRouter>>) -> Result<Self> {
         ensure_rustls_crypto_provider();
         let http = reqwest::Client::builder()
@@ -513,6 +516,21 @@ impl LiveTransportBackend {
             .build()
             .context("Failed to build pure-Rust reqwest client")?;
         Ok(Self { http, mcp })
+    }
+
+    /// Creates a new [`LiveTransportBackend`] without MCP routing.
+    ///
+    /// # Errors
+    /// Returns an error if the pure-Rust `reqwest` client fails to initialize.
+    #[allow(dead_code)]
+    #[cfg(not(feature = "mcp"))]
+    pub(crate) fn new_without_mcp() -> Result<Self> {
+        ensure_rustls_crypto_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("Failed to build pure-Rust reqwest client")?;
+        Ok(Self { http })
     }
 }
 
@@ -527,11 +545,18 @@ impl TransportBackend for LiveTransportBackend {
             TransportKind::Nats => send_nats(endpoint, envelope).await,
             TransportKind::Mqtt => send_mqtt(endpoint, envelope).await,
             TransportKind::A2a => send_a2a(&self.http, endpoint, envelope).await,
+            #[cfg(feature = "mcp")]
             TransportKind::Mcp => send_mcp(self.mcp.as_deref(), endpoint, envelope).await,
+            #[cfg(not(feature = "mcp"))]
+            TransportKind::Mcp => {
+                let _ = (endpoint, envelope);
+                bail!("MCP transport requires the 'mcp' Cargo feature")
+            }
         }
     }
 }
 
+#[cfg(feature = "teams-nats")]
 async fn send_nats(
     endpoint: &ResolvedEndpoint,
     envelope: &GraphEnvelope,
@@ -578,6 +603,15 @@ async fn send_nats(
     })
 }
 
+#[cfg(not(feature = "teams-nats"))]
+async fn send_nats(
+    _endpoint: &ResolvedEndpoint,
+    _envelope: &GraphEnvelope,
+) -> Result<TransportResponse> {
+    bail!("NATS transport requires the 'teams-nats' Cargo feature")
+}
+
+#[cfg(feature = "teams-mqtt")]
 async fn send_mqtt(
     endpoint: &ResolvedEndpoint,
     envelope: &GraphEnvelope,
@@ -649,6 +683,14 @@ async fn send_mqtt(
     })
 }
 
+#[cfg(not(feature = "teams-mqtt"))]
+async fn send_mqtt(
+    _endpoint: &ResolvedEndpoint,
+    _envelope: &GraphEnvelope,
+) -> Result<TransportResponse> {
+    bail!("MQTT transport requires the 'teams-mqtt' Cargo feature")
+}
+
 async fn send_a2a(
     http: &reqwest::Client,
     endpoint: &ResolvedEndpoint,
@@ -697,6 +739,7 @@ async fn send_a2a(
     }
 }
 
+#[cfg(feature = "mcp")]
 async fn send_mcp(
     mcp: Option<&McpToolRouter>,
     endpoint: &ResolvedEndpoint,

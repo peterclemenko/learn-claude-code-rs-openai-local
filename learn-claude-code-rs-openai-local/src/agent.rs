@@ -22,21 +22,25 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument, info, instrument, warn};
 
+#[cfg(feature = "process-tools")]
+use crate::background::{
+    BackgroundConfig, BackgroundManager, format_notifications as format_background_notifications,
+};
+#[cfg(feature = "mcp")]
+use crate::mcp::McpToolRouter;
 #[cfg(test)]
 use crate::memory::NoopMemoryBackend;
+#[cfg(feature = "process-tools")]
+use crate::tools::{BackgroundTool, BashTool};
 use crate::{
-    background::{
-        BackgroundConfig, BackgroundManager,
-        format_notifications as format_background_notifications,
-    },
     compactor::{CompactionConfig, ContextCompactor},
     context_window::{ContextWindowProvider, OllamaContextWindowProvider},
     cron::CronScheduler,
     error_recovery::{ErrorKind, ErrorRecoveryConfig, ErrorRecoveryEngine, RecoveryAction},
+    events::{AgentEvent, AgentObserver, NoopObserver},
     hooks::{
         HookConfig, HookContext, HookDecision, HookDispatcher, HookEvent, RecoveryDiagnostics,
     },
-    mcp::McpToolRouter,
     memory::{MemoryBackend, MemoryQuery, build_memory_from_config, config::MemorySystemConfig},
     permission::PermissionManager,
     prompt::PromptManager,
@@ -47,9 +51,7 @@ use crate::{
         config::TaskSystemConfig, hooked_backend,
     },
     teams::TeamMessageSystem,
-    tools::{
-        BackgroundTool, BashTool, EditFileTool, ReadFileTool, TodoTool, ToolRegistry, WriteFileTool,
-    },
+    tools::{EditFileTool, ReadFileTool, TodoTool, ToolRegistry, ToonTool, WriteFileTool},
     types::{AgentRonConfig, SubagentConfig, TodoState, toon_table},
 };
 
@@ -63,6 +65,16 @@ pub(crate) trait ChatCompletionClient: Send + Sync {
 
 struct OpenAiChatCompletionClient {
     client: Client<OpenAIConfig>,
+}
+
+pub(crate) fn openai_chat_client(base_url: &str, api_key: &str) -> Arc<dyn ChatCompletionClient> {
+    Arc::new(OpenAiChatCompletionClient {
+        client: Client::with_config(
+            OpenAIConfig::new()
+                .with_api_base(base_url)
+                .with_api_key(api_key),
+        ),
+    })
 }
 
 #[async_trait]
@@ -102,15 +114,21 @@ pub(crate) struct AgentRuntime {
     pub(crate) hooks: Arc<HookDispatcher>,
     pub(crate) memory: Arc<dyn MemoryBackend>,
     pub(crate) tasks: Arc<dyn TaskBackend>,
-    pub(crate) backgrounds: Arc<BackgroundManager>,
+    #[cfg(feature = "process-tools")]
+    pub(crate) backgrounds: Option<Arc<BackgroundManager>>,
     pub(crate) prompts: Arc<PromptManager>,
     pub(crate) cron: Arc<CronScheduler>,
     pub(crate) teams: Arc<TeamMessageSystem>,
     pub(crate) workers: Arc<crate::teams::worker::AutonomousWorkerManager>,
-    pub(crate) worktrees: Arc<crate::teams::worktree::WorktreeManager>,
-    pub(crate) mcp: Arc<McpToolRouter>,
+    #[cfg(feature = "process-tools")]
+    pub(crate) worktrees: Option<Arc<crate::teams::worktree::WorktreeManager>>,
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp: Option<Arc<McpToolRouter>>,
+    #[allow(dead_code)]
     pub(crate) shell_config: crate::tools::ShellConfig,
     pub(crate) tool_context: Arc<std::sync::RwLock<s20_tool_refactor::ToolContext>>,
+    pub(crate) observer: Arc<dyn AgentObserver>,
+    pub(crate) extra_tools: Arc<Vec<Arc<dyn ToonTool>>>,
 }
 
 /// Structured record of a single tool call and its output during [`Agent::run`].
@@ -155,11 +173,13 @@ pub struct Agent {
     recovery: Arc<ErrorRecoveryEngine>,
     memory: Arc<dyn MemoryBackend>,
     tasks: Arc<dyn TaskBackend>,
-    backgrounds: Arc<BackgroundManager>,
+    #[cfg(feature = "process-tools")]
+    backgrounds: Option<Arc<BackgroundManager>>,
     prompts: Arc<PromptManager>,
     cron: Arc<CronScheduler>,
     teams: Arc<TeamMessageSystem>,
     tool_context: Arc<std::sync::RwLock<s20_tool_refactor::ToolContext>>,
+    observer: Arc<dyn AgentObserver>,
 }
 
 impl Agent {
@@ -310,11 +330,15 @@ impl Agent {
             HookDispatcher::disabled()
         });
         let tasks = hooked_backend(tasks, Arc::clone(&hooks));
-        let background_config = BackgroundConfig::load_or_default("config/background_tasks.ron")?;
-        let backgrounds = Arc::new(BackgroundManager::with_hooks(
-            background_config,
-            Arc::clone(&hooks),
-        )?);
+        #[cfg(feature = "process-tools")]
+        let backgrounds = {
+            let background_config =
+                BackgroundConfig::load_or_default("config/background_tasks.ron")?;
+            Some(Arc::new(BackgroundManager::with_hooks(
+                background_config,
+                Arc::clone(&hooks),
+            )?))
+        };
         let cron = Arc::new(CronScheduler::load_or_default(
             "config/cron.ron",
             Arc::clone(&hooks),
@@ -341,7 +365,8 @@ impl Agent {
             Arc::clone(&permissions),
         )?);
         let worktree_root = std::env::current_dir()?.join(".worktrees");
-        let worktrees = Arc::new(crate::teams::worktree::WorktreeManager::new(
+        #[cfg(feature = "process-tools")]
+        let worktrees = Some(Arc::new(crate::teams::worktree::WorktreeManager::new(
             crate::teams::worktree::WorktreeManagerConfig::new(
                 &worktree_root,
                 std::env::current_dir()?,
@@ -350,12 +375,16 @@ impl Agent {
             Arc::clone(&tasks),
             Arc::clone(&hooks),
             Arc::clone(&permissions),
-        )?);
+        )?));
         let shell_config = crate::tools::ShellConfig::load_or_default("config/shell.ron")?;
         let tool_context = Arc::new(std::sync::RwLock::new(
             s20_tool_refactor::ToolContext::default().with_worktree_lane_root(worktree_root),
         ));
-        let mcp = Arc::new(McpToolRouter::load("config/mcp.ron", Arc::clone(&hooks))?);
+        #[cfg(feature = "mcp")]
+        let mcp = Some(Arc::new(McpToolRouter::load(
+            "config/mcp.ron",
+            Arc::clone(&hooks),
+        )?));
         if cron.is_enabled() {
             let _scheduler_task = cron.start();
         }
@@ -370,15 +399,20 @@ impl Agent {
             hooks,
             memory,
             tasks,
+            #[cfg(feature = "process-tools")]
             backgrounds,
             prompts: Arc::clone(&prompts),
             cron,
             teams,
             workers,
+            #[cfg(feature = "process-tools")]
             worktrees,
+            #[cfg(feature = "mcp")]
             mcp,
             shell_config,
             tool_context,
+            observer: Arc::new(NoopObserver),
+            extra_tools: Arc::new(Vec::new()),
         };
         let allowed_tools = config.allowed_tools.clone();
         Ok(Self::from_runtime(
@@ -399,25 +433,43 @@ impl Agent {
         depth_limit: Option<usize>,
         allowed_tools: Vec<String>,
     ) -> Self {
-        let mut tools = ToolRegistry::with_mcp(
+        #[cfg(feature = "mcp")]
+        let mut tools = if let Some(mcp) = &runtime.mcp {
+            ToolRegistry::with_mcp(
+                Arc::clone(&runtime.permissions),
+                Arc::clone(&runtime.hooks),
+                Arc::clone(&runtime.recovery),
+                Arc::clone(mcp),
+            )
+        } else {
+            ToolRegistry::with_permissions_and_hooks(
+                Arc::clone(&runtime.permissions),
+                Arc::clone(&runtime.hooks),
+                Arc::clone(&runtime.recovery),
+            )
+        };
+        #[cfg(not(feature = "mcp"))]
+        let mut tools = ToolRegistry::with_permissions_and_hooks(
             Arc::clone(&runtime.permissions),
             Arc::clone(&runtime.hooks),
             Arc::clone(&runtime.recovery),
-            Arc::clone(&runtime.mcp),
-        )
-        .with_context(Arc::clone(&runtime.tool_context));
+        );
+        tools = tools.with_context(Arc::clone(&runtime.tool_context));
         for tool in &allowed_tools {
             match tool.as_str() {
                 "select_system_prompt" => tools.register(
                     crate::tools::SelectSystemPromptTool::new(Arc::clone(&runtime.prompts)),
                 ),
+                #[cfg(feature = "process-tools")]
                 "bash" => tools.register(BashTool),
+                #[cfg(feature = "process-tools")]
                 "shell_exec" if runtime.shell_config.enabled => {
                     tools.register(crate::tools::ShellExecTool::new(
                         runtime.shell_config.clone(),
                         Arc::clone(&runtime.tool_context),
                     ))
                 }
+                #[cfg(feature = "process-tools")]
                 "shell_exec" => {}
                 "read_file" => tools.register(ReadFileTool),
                 "write_file" => tools.register(WriteFileTool),
@@ -447,11 +499,22 @@ impl Agent {
                 "task_delete" => tools.register(crate::tools::TaskManagementTool::delete(
                     Arc::clone(&runtime.tasks),
                 )),
-                "background_run" if runtime.backgrounds.is_enabled() => {
-                    tools.register(BackgroundTool::run(Arc::clone(&runtime.backgrounds)))
+                #[cfg(feature = "process-tools")]
+                "background_run"
+                    if runtime
+                        .backgrounds
+                        .as_ref()
+                        .is_some_and(|bg| bg.is_enabled()) =>
+                {
+                    if let Some(bg) = &runtime.backgrounds {
+                        tools.register(BackgroundTool::run(Arc::clone(bg)));
+                    }
                 }
+                #[cfg(feature = "process-tools")]
                 "check_background" => {
-                    tools.register(BackgroundTool::check(Arc::clone(&runtime.backgrounds)))
+                    if let Some(bg) = &runtime.backgrounds {
+                        tools.register(BackgroundTool::check(Arc::clone(bg)));
+                    }
                 }
                 "delegate_task" if !runtime.subagents.is_empty() => {
                     tools.register(DelegateTaskTool::new(
@@ -479,27 +542,48 @@ impl Agent {
                 "claim_task" => tools.register(crate::tools::ClaimTaskTool::new(Arc::clone(
                     &runtime.workers,
                 ))),
-                "worktree_create" => tools.register(crate::tools::WorktreeTool::create(
-                    Arc::clone(&runtime.worktrees),
-                )),
-                "worktree_list" => tools.register(crate::tools::WorktreeTool::list(Arc::clone(
-                    &runtime.worktrees,
-                ))),
-                "worktree_enter" => tools.register(crate::tools::WorktreeTool::enter(Arc::clone(
-                    &runtime.worktrees,
-                ))),
-                "worktree_status" => tools.register(crate::tools::WorktreeTool::status(
-                    Arc::clone(&runtime.worktrees),
-                )),
-                "worktree_run" => tools.register(crate::tools::WorktreeTool::run(Arc::clone(
-                    &runtime.worktrees,
-                ))),
-                "worktree_closeout" => tools.register(crate::tools::WorktreeTool::closeout(
-                    Arc::clone(&runtime.worktrees),
-                )),
-                "worktree_events" => tools.register(crate::tools::WorktreeTool::events(
-                    Arc::clone(&runtime.worktrees),
-                )),
+                #[cfg(feature = "process-tools")]
+                "worktree_create" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::create(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_list" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::list(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_enter" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::enter(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_status" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::status(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_run" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::run(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_closeout" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::closeout(Arc::clone(wt)));
+                    }
+                }
+                #[cfg(feature = "process-tools")]
+                "worktree_events" => {
+                    if let Some(wt) = &runtime.worktrees {
+                        tools.register(crate::tools::WorktreeTool::events(Arc::clone(wt)));
+                    }
+                }
                 "delegate_task" => {
                     warn!(
                         agent = %config.name,
@@ -510,6 +594,10 @@ impl Agent {
                     warn!(agent = %config.name, tool = unknown, "Unknown agent tool ignored")
                 }
             }
+        }
+
+        for extra in runtime.extra_tools.iter() {
+            tools.register_arc(Arc::clone(extra));
         }
 
         let tools = Arc::new(tools);
@@ -535,11 +623,13 @@ impl Agent {
             recovery: Arc::clone(&runtime.recovery),
             memory: Arc::clone(&runtime.memory),
             tasks: Arc::clone(&runtime.tasks),
-            backgrounds: Arc::clone(&runtime.backgrounds),
+            #[cfg(feature = "process-tools")]
+            backgrounds: runtime.backgrounds.clone(),
             prompts: Arc::clone(&runtime.prompts),
             cron: Arc::clone(&runtime.cron),
             teams: Arc::clone(&runtime.teams),
             tool_context: runtime.tool_context,
+            observer: Arc::clone(&runtime.observer),
         }
     }
 
@@ -576,10 +666,12 @@ impl Agent {
 
     pub async fn session_start(&self) {
         self.hooks.session_start().await;
+        self.observer.on_event(AgentEvent::SessionStarted);
     }
 
     pub async fn session_end(&self) {
         self.hooks.session_end().await;
+        self.observer.on_event(AgentEvent::SessionEnded);
     }
 
     #[cfg(test)]
@@ -616,6 +708,7 @@ impl Agent {
         prompt: &str,
     ) -> Result<(String, Vec<ChatCompletionRequestMessage>)> {
         self.hooks.session_start().await;
+        self.observer.on_event(AgentEvent::SessionStarted);
         let submitted = self
             .hooks
             .dispatch(HookContext {
@@ -657,6 +750,7 @@ impl Agent {
         ];
         let result = self.run_turns(&mut messages).await;
         self.hooks.session_end().await;
+        self.observer.on_event(AgentEvent::SessionEnded);
         result.map(|answer| (answer, messages))
     }
 
@@ -667,6 +761,7 @@ impl Agent {
     ) -> Result<String> {
         self.turns_completed.store(0, Ordering::Relaxed);
         for turn in 1..=self.config.max_turns {
+            self.observer.on_event(AgentEvent::TurnStarted { turn });
             let span = tracing::span!(tracing::Level::INFO, "agent.turn", turn);
             let outcome = async {
                 self.inject_dynamic_context(messages).await?;
@@ -678,14 +773,23 @@ impl Agent {
                     .await?
                 {
                     info!(snapshot = %snapshot.render_toon(), "Compacted historical conversation context");
+                    self.observer.on_event(AgentEvent::CompactionTriggered {
+                        before_tokens: snapshot.original_tokens,
+                        after_tokens: snapshot.compacted_tokens,
+                    });
                 }
                 self.request_turn(messages, context_window_tokens).await
             }
             .instrument(span)
             .await?;
+            self.observer.on_event(AgentEvent::TurnCompleted { turn });
             match outcome {
                 TurnOutcome::Complete(content) => {
                     self.turns_completed.store(turn, Ordering::Relaxed);
+                    self.observer.on_event(AgentEvent::AssistantMessage {
+                        turn,
+                        content: content.clone(),
+                    });
                     return Ok(content);
                 }
                 TurnOutcome::ToolsDispatched(count) => {
@@ -752,8 +856,11 @@ impl Agent {
             .format_for_context(&task_items)
             .await
             .context("Failed to format durable task context")?;
-        let background_notifications = if self.backgrounds.inject_completions_into_context() {
-            self.backgrounds
+        #[cfg(feature = "process-tools")]
+        let background_notifications = if let Some(backgrounds) = &self.backgrounds
+            && backgrounds.inject_completions_into_context()
+        {
+            backgrounds
                 .drain_notifications()
                 .context("Failed to drain completed background notifications")?
         } else {
@@ -776,6 +883,7 @@ impl Agent {
         }
         system_prompt.push_str("\n\nActive durable tasks (TOON):\n");
         system_prompt.push_str(&task_context);
+        #[cfg(feature = "process-tools")]
         if !background_notifications.is_empty() {
             system_prompt.push_str("\n\nCompleted background jobs (TOON):\n");
             system_prompt.push_str(&format_background_notifications(&background_notifications));
@@ -1060,13 +1168,25 @@ impl Agent {
                     call_id = %call.id,
                     "Dispatching TOON tool call"
                 );
-                let result = self
+                self.observer.on_event(AgentEvent::ToolCallStarted {
+                    call_id: call.id.clone(),
+                    tool_name: call.function.name.clone(),
+                    arguments: call.function.arguments.clone(),
+                });
+                let execution = self
                     .tools
-                    .dispatch(&call.function.name, &call.function.arguments)
+                    .dispatch_with_metrics(&call.function.name, &call.function.arguments)
                     .await?;
+                self.observer.on_event(AgentEvent::ToolCallCompleted {
+                    call_id: call.id.clone(),
+                    tool_name: call.function.name.clone(),
+                    output: execution.output.clone(),
+                    duration_ms: execution.metrics.duration_ms,
+                    succeeded: execution.metrics.succeeded,
+                });
                 let tool_message = ChatCompletionRequestToolMessageArgs::default()
                     .tool_call_id(call.id)
-                    .content(result)
+                    .content(execution.output)
                     .build()?;
                 messages.push(ChatCompletionRequestMessage::Tool(tool_message));
             }
@@ -1324,9 +1444,11 @@ mod tests {
     use tracing::{Instrument, instrument::WithSubscriber};
     use tracing_subscriber::prelude::*;
 
+    #[cfg(feature = "mcp")]
+    use super::McpToolRouter;
     use super::{
-        Agent, ChatCompletionClient, McpToolRouter, context_window_utilization,
-        model_usage_metrics, validate_chat_message_history,
+        Agent, ChatCompletionClient, context_window_utilization, model_usage_metrics,
+        validate_chat_message_history,
     };
     use crate::{
         compactor::CompactionConfig,
@@ -1698,6 +1820,7 @@ mod tests {
         assert_eq!(request_messages[1]["content"], untrusted_toon);
     }
 
+    #[cfg(feature = "process-tools")]
     #[tokio::test]
     async fn background_notifications_are_injected_at_turn_boundaries_without_role_drift() {
         let client = Arc::new(MockChatClient::new(vec![
@@ -1718,6 +1841,8 @@ mod tests {
         .unwrap();
         let job = agent
             .backgrounds
+            .as_ref()
+            .expect("backgrounds enabled")
             .spawn_background("printf 'turn-boundary-ready'")
             .await
             .unwrap();
@@ -1725,6 +1850,8 @@ mod tests {
             loop {
                 if agent
                     .backgrounds
+                    .as_ref()
+                    .expect("backgrounds enabled")
                     .check_background(&job.id)
                     .unwrap()
                     .is_some_and(|job| job.status.is_terminal())
@@ -1762,6 +1889,7 @@ mod tests {
         assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn malicious_mcp_tool_description_cannot_change_system_identity() {
         let sentinel = "MCP_DESCRIPTION_SYSTEM_IDENTITY_SENTINEL";
@@ -2103,6 +2231,7 @@ mod tests {
         assert_eq!(context_window_utilization(1, 0), None);
     }
 
+    #[cfg(feature = "process-tools")]
     #[tokio::test]
     async fn matched_skill_is_injected_and_traced_during_the_mock_chat_cycle() {
         let _subscriber_lock = crate::test_telemetry::lock_test_subscriber_async().await;
@@ -2212,6 +2341,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "process-tools")]
     #[tokio::test]
     async fn nested_subagents_use_mock_local_runtime_context_and_tool_permissions() {
         let client = Arc::new(MockChatClient::new(vec![

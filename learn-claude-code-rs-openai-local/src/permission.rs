@@ -2,9 +2,12 @@ use std::{
     collections::BTreeMap,
     fmt, fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+#[cfg(feature = "cli")]
 use inquire::Select;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -129,7 +132,133 @@ struct SafetyRule {
     deny: bool,
 }
 
-#[derive(Debug)]
+/// Decision returned by a [`PermissionHandler`] for an interactive tool permission prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionDecision {
+    /// Permit this single invocation only.
+    AllowOnce,
+    /// Deny this invocation.
+    Deny,
+    /// Permit this invocation and persist a wildcard allow rule for the tool.
+    AlwaysAllow,
+}
+
+/// Contextual details passed to a [`PermissionHandler`] when a tool requires confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// Name of the tool requesting execution.
+    pub tool_name: String,
+    /// Truncated preview of the tool arguments/payload.
+    pub payload_preview: String,
+    /// Full raw payload passed to the tool.
+    pub raw_payload: String,
+}
+
+/// Async permission prompt handler for embedded, mobile, or CLI hosts.
+///
+/// Embedded applications implement this trait to surface native approval dialogs
+/// (e.g., iOS/Android sheets or desktop modals) without blocking on terminal stdin.
+#[async_trait]
+pub trait PermissionHandler: Send + Sync {
+    /// Requests a permission decision from the host application or user.
+    async fn request_permission(&self, request: PermissionRequest) -> Result<PermissionDecision>;
+}
+
+/// Safe default [`PermissionHandler`] for headless or embedded environments that denies
+/// any tool call requiring interactive confirmation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyAllPermissionHandler;
+
+#[async_trait]
+impl PermissionHandler for DenyAllPermissionHandler {
+    async fn request_permission(&self, _request: PermissionRequest) -> Result<PermissionDecision> {
+        Ok(PermissionDecision::Deny)
+    }
+}
+
+/// Permissive [`PermissionHandler`] for trusted sandboxes or automated test harnesses.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAllPermissionHandler;
+
+#[async_trait]
+impl PermissionHandler for AllowAllPermissionHandler {
+    async fn request_permission(&self, _request: PermissionRequest) -> Result<PermissionDecision> {
+        Ok(PermissionDecision::AllowOnce)
+    }
+}
+
+/// [`PermissionHandler`] backed by a synchronous host callback.
+pub struct CallbackPermissionHandler<F> {
+    callback: F,
+}
+
+impl<F> CallbackPermissionHandler<F>
+where
+    F: Fn(PermissionRequest) -> PermissionDecision + Send + Sync,
+{
+    /// Wraps `callback` as an async [`PermissionHandler`].
+    pub fn new(callback: F) -> Self {
+        Self { callback }
+    }
+}
+
+#[async_trait]
+impl<F> PermissionHandler for CallbackPermissionHandler<F>
+where
+    F: Fn(PermissionRequest) -> PermissionDecision + Send + Sync,
+{
+    async fn request_permission(&self, request: PermissionRequest) -> Result<PermissionDecision> {
+        Ok((self.callback)(request))
+    }
+}
+
+/// Interactive terminal [`PermissionHandler`] powered by `inquire::Select`.
+#[cfg(feature = "cli")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CliPermissionHandler;
+
+#[cfg(feature = "cli")]
+#[async_trait]
+impl PermissionHandler for CliPermissionHandler {
+    async fn request_permission(&self, request: PermissionRequest) -> Result<PermissionDecision> {
+        let prompt = format!(
+            "[Permission] {}: {}",
+            request.tool_name, request.payload_preview
+        );
+        let choice = tokio::task::spawn_blocking(move || {
+            Select::new(
+                &prompt,
+                vec![
+                    UserChoice::AllowOnce,
+                    UserChoice::Deny,
+                    UserChoice::AlwaysAllow,
+                ],
+            )
+            .prompt()
+            .context("Failed to read permission decision")
+        })
+        .await
+        .context("Permission prompt task failed")??;
+
+        Ok(match choice {
+            UserChoice::AllowOnce => PermissionDecision::AllowOnce,
+            UserChoice::Deny => PermissionDecision::Deny,
+            UserChoice::AlwaysAllow => PermissionDecision::AlwaysAllow,
+        })
+    }
+}
+
+fn default_permission_handler() -> Arc<dyn PermissionHandler> {
+    #[cfg(feature = "cli")]
+    {
+        Arc::new(CliPermissionHandler)
+    }
+    #[cfg(not(feature = "cli"))]
+    {
+        Arc::new(DenyAllPermissionHandler)
+    }
+}
+
 pub(crate) struct PermissionManager {
     root: PathBuf,
     defaults: PermissionDefaults,
@@ -138,8 +267,25 @@ pub(crate) struct PermissionManager {
     mode_override: Option<PermissionMode>,
     consecutive_denials: usize,
     bash_safety_rules: Vec<SafetyRule>,
+    handler: Arc<dyn PermissionHandler>,
 }
 
+impl fmt::Debug for PermissionManager {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PermissionManager")
+            .field("root", &self.root)
+            .field("defaults", &self.defaults)
+            .field("tool_configs", &self.tool_configs)
+            .field("active_profile", &self.active_profile)
+            .field("mode_override", &self.mode_override)
+            .field("consecutive_denials", &self.consecutive_denials)
+            .field("bash_safety_rules", &self.bash_safety_rules)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserChoice {
     AllowOnce,
@@ -147,6 +293,7 @@ enum UserChoice {
     AlwaysAllow,
 }
 
+#[cfg(feature = "cli")]
 impl fmt::Display for UserChoice {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -173,11 +320,40 @@ impl PermissionManager {
             mode_override: None,
             consecutive_denials: 0,
             bash_safety_rules: make_bash_safety_rules()?,
+            handler: default_permission_handler(),
         };
         if let Some(profile) = active_profile {
             manager.switch_profile(&profile)?;
         }
         Ok(manager)
+    }
+
+    /// Creates an in-memory [`PermissionManager`] suitable for embedded/mobile hosts
+    /// without reading RON files from disk.
+    pub(crate) fn default_embedded(handler: Arc<dyn PermissionHandler>) -> Self {
+        Self {
+            root: PathBuf::new(),
+            defaults: PermissionDefaults {
+                fallback_mode: PermissionMode::Default,
+                active_profile: None,
+                persist_always_allow: false,
+            },
+            tool_configs: BTreeMap::new(),
+            active_profile: None,
+            mode_override: None,
+            consecutive_denials: 0,
+            bash_safety_rules: Vec::new(),
+            handler,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_handler(&mut self, handler: Arc<dyn PermissionHandler>) {
+        self.handler = handler;
+    }
+
+    pub(crate) fn handler(&self) -> Arc<dyn PermissionHandler> {
+        Arc::clone(&self.handler)
     }
 
     #[cfg(test)]
@@ -229,6 +405,7 @@ impl PermissionManager {
             mode_override: None,
             consecutive_denials: 0,
             bash_safety_rules: Vec::new(),
+            handler: Arc::new(AllowAllPermissionHandler),
         }
     }
 
@@ -350,6 +527,7 @@ impl PermissionManager {
         )
     }
 
+    #[cfg(feature = "mcp")]
     pub(crate) fn check_mcp(
         &self,
         tool_name: &str,
@@ -388,26 +566,25 @@ impl PermissionManager {
         (behavior, reason)
     }
 
-    pub(crate) fn ask_user(&mut self, tool_name: &str, payload: &str) -> Result<bool> {
-        let preview = truncate(payload, 200);
-        let prompt = format!("[Permission] {tool_name}: {preview}");
-        let choice = Select::new(
-            &prompt,
-            vec![
-                UserChoice::AllowOnce,
-                UserChoice::Deny,
-                UserChoice::AlwaysAllow,
-            ],
-        )
-        .prompt()
-        .context("Failed to read permission decision")?;
+    pub(crate) fn build_request(tool_name: &str, payload: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: tool_name.to_owned(),
+            payload_preview: truncate(payload, 200),
+            raw_payload: payload.to_owned(),
+        }
+    }
 
-        match choice {
-            UserChoice::AllowOnce => {
+    pub(crate) fn record_decision(
+        &mut self,
+        tool_name: &str,
+        decision: PermissionDecision,
+    ) -> Result<bool> {
+        match decision {
+            PermissionDecision::AllowOnce => {
                 self.consecutive_denials = 0;
                 Ok(true)
             }
-            UserChoice::Deny => {
+            PermissionDecision::Deny => {
                 self.consecutive_denials += 1;
                 if self.consecutive_denials >= 3 {
                     tracing::warn!(
@@ -417,7 +594,7 @@ impl PermissionManager {
                 }
                 Ok(false)
             }
-            UserChoice::AlwaysAllow => {
+            PermissionDecision::AlwaysAllow => {
                 self.add_allow_rule(tool_name)?;
                 self.consecutive_denials = 0;
                 Ok(true)
@@ -616,6 +793,7 @@ fn matching_rule<'a>(
 }
 
 fn permission_value(tool_name: &str, payload: &str) -> Result<String> {
+    #[cfg(feature = "process-tools")]
     if tool_name == "shell_exec" {
         return crate::tools::parse_shell_exec_input(payload).map(|input| input.command);
     }
@@ -1075,6 +1253,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn strict_and_plan_modes_deny_mcp_write_and_high_risk_mutations() {
         crate::test_telemetry::run_test_case(
@@ -1112,6 +1291,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn auto_mode_does_not_cache_mcp_approval_between_turns() {
         crate::test_telemetry::run_test_case(

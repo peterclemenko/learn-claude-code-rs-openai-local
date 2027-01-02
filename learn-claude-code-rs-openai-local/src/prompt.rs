@@ -378,6 +378,35 @@ impl PromptManager {
         })
     }
 
+    /// Creates an in-memory [`PromptManager`] from an inline system prompt string without
+    /// reading any files from disk.
+    ///
+    /// # Arguments
+    /// * `name` - Logical identifier for the inline prompt.
+    /// * `system_prompt` - Full system prompt text to render for the agent.
+    #[instrument(name = "prompt.manager.inline", skip(name, system_prompt))]
+    pub fn from_inline(name: impl Into<String>, system_prompt: impl Into<String>) -> Self {
+        let name = name.into();
+        let template = PromptTemplate {
+            metadata: PromptMetadata {
+                name: name.clone(),
+                description: "Inline embedded prompt".to_owned(),
+                version: None,
+                tags: Vec::new(),
+            },
+            identity: system_prompt.into(),
+            instructions: String::new(),
+            tool_guidelines: String::new(),
+            safety_and_constraints: String::new(),
+            custom_sections: BTreeMap::new(),
+            variables: BTreeMap::new(),
+        };
+        Self {
+            directory: Arc::new(PathBuf::new()),
+            active: Arc::new(RwLock::new(ActivePromptState { name, template })),
+        }
+    }
+
     #[instrument(
         name = "prompt.selection.resolve",
         skip(self),

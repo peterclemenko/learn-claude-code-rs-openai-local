@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use ron::ser::{PrettyConfig, to_string_pretty};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "memory-stoolap")]
 use stoolap::Database;
 use tokio::task::JoinSet;
 use tracing::{Instrument, info, info_span, instrument};
@@ -1268,10 +1269,12 @@ impl GrafeoStore for InMemoryGrafeoStore {
 }
 
 /// Pure-Rust embedded Stoolap-backed [`GrafeoStore`] persisting RON snapshots.
+#[cfg(feature = "memory-stoolap")]
 pub struct StoolapGrafeoStore {
     database: Mutex<Database>,
 }
 
+#[cfg(feature = "memory-stoolap")]
 impl StoolapGrafeoStore {
     /// Opens an in-memory Stoolap Grafeo snapshot store and initializes its schema.
     ///
@@ -1329,6 +1332,7 @@ impl StoolapGrafeoStore {
     }
 }
 
+#[cfg(feature = "memory-stoolap")]
 impl GrafeoStore for StoolapGrafeoStore {
     fn persist_snapshot(&self, snapshot: GrafeoSnapshot) -> Result<()> {
         let guard = self
@@ -2149,6 +2153,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "memory-stoolap")]
     #[tokio::test]
     async fn fanout_join_barrier_completes_and_persists_stoolap_snapshots() {
         let spec = GraphSpec {
@@ -2473,6 +2478,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "memory-stoolap")]
     #[tokio::test]
     async fn otel_grafeo_ron_projection_round_trips_and_emits_status_span() {
         let exporter = InMemorySpanExporter::default();

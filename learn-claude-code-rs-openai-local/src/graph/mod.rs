@@ -8,12 +8,13 @@
 pub mod coordinator;
 pub mod transport;
 
+#[cfg(feature = "memory-stoolap")]
+pub use coordinator::StoolapGrafeoStore;
 pub use coordinator::{
     ActivityExecutor, ActivityRequest, BranchOutcome, CoordinatorAction, EdgeCondition, EdgeSpec,
     ExecutionBudget, ExecutionCoordinator, FanOutBarrier, FanOutBranch, GrafeoSnapshot,
     GrafeoStore, GraphRunProjection, GraphRunStatus, GraphSpec, GraphState, InMemoryGrafeoStore,
     LocalExecutionCoordinator, LocalGraphRunner, NodeKind, NodeOutcome, NodeSpec, OutcomeStatus,
-    StoolapGrafeoStore,
 };
 pub use transport::{
     DeduplicationDecision, GraphEnvelope, IdempotencyLedger, InMemoryIdempotencyLedger,

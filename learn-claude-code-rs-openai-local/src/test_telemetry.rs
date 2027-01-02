@@ -8,9 +8,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+#[cfg(feature = "otel-otlp")]
 use opentelemetry::trace::TracerProvider as _;
+#[cfg(feature = "otel-otlp")]
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
+#[cfg(feature = "otel-otlp")]
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::{Instrument, info, info_span};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -121,6 +125,7 @@ fn test_telemetry() -> &'static TestTelemetry {
 }
 
 fn initialize_test_tracing() -> Result<TestTelemetry> {
+    #[cfg(feature = "otel-otlp")]
     if should_export_telemetry()? {
         let runtime = test_runtime()?;
         let _runtime_guard = runtime.enter();
@@ -157,6 +162,13 @@ fn initialize_test_tracing() -> Result<TestTelemetry> {
             provider: Some(provider),
         })
     } else {
+        tracing_subscriber::registry()
+            .try_init()
+            .context("Failed to initialize test tracing subscriber")?;
+        Ok(TestTelemetry { provider: None })
+    }
+    #[cfg(not(feature = "otel-otlp"))]
+    {
         tracing_subscriber::registry()
             .try_init()
             .context("Failed to initialize test tracing subscriber")?;
