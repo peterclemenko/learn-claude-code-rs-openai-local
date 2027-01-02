@@ -405,5 +405,11 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            SubagentResult::from_toon(
+                "subagent_result[1]{id,agent,task,status,result,turns}:\nsubagent-1,code_runner,task,BogusStatus,ok,1"
+            )
+            .is_err()
+        );
     }
 }

@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::instrument;
 
@@ -197,6 +197,10 @@ impl AgentBuilder {
             !config.model.trim().is_empty() || self.inference_config.is_some(),
             "Agent model must not be empty when no InferenceConfig is provided"
         );
+        if self.inference_config.is_none() {
+            reqwest::Url::parse(&config.base_url)
+                .with_context(|| format!("Invalid Agent base_url '{}'", config.base_url))?;
+        }
         self.compaction_config.validate()?;
 
         let (client, inference_profile): (Arc<dyn ChatCompletionClient>, Option<String>) =
@@ -311,7 +315,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use async_openai::types::chat::{
         ChatChoice, ChatCompletionMessageToolCalls, ChatCompletionResponseMessage,
         CreateChatCompletionRequest, CreateChatCompletionResponse, FinishReason, FunctionCall,
@@ -513,6 +517,47 @@ mod tests {
                 .build()
                 .is_err()
         );
+        assert!(
+            AgentBuilder::minimal("not-a-valid-url", "", "mock")
+                .build()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_mode_permission_handler_error_propagates_and_emits_session_ended() -> Result<()> {
+        struct FailingPermissionHandler;
+        #[async_trait]
+        impl crate::PermissionHandler for FailingPermissionHandler {
+            async fn request_permission(
+                &self,
+                _request: crate::PermissionRequest,
+            ) -> Result<PermissionDecision> {
+                anyhow::bail!("host permission sheet cancelled")
+            }
+        }
+
+        let (observer, mut rx) = ChannelObserver::channel();
+        let client = Arc::new(ScriptedClient::new(vec![mock_response(
+            None,
+            vec![ping_tool_call("call-err")],
+        )]));
+        let mut agent = AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "mock")
+            .observer(observer)
+            .permission_handler(Arc::new(FailingPermissionHandler))
+            .with_tool(PingTool)
+            .build()?;
+        agent.set_client_for_tests(client);
+
+        let err = agent.run("ping").await.unwrap_err();
+        assert!(err.to_string().contains("host permission sheet cancelled"));
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(matches!(events.first(), Some(AgentEvent::SessionStarted)));
+        assert!(matches!(events.last(), Some(AgentEvent::SessionEnded)));
+        Ok(())
     }
 
     #[tokio::test]
