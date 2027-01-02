@@ -35,8 +35,9 @@ use tracing::{Instrument, info, instrument};
 use crate::mcp::{McpRisk, McpToolRouter, RegisteredMcpTool, normalized_call_toon};
 use crate::{
     error_recovery::{ErrorKind, ErrorRecoveryEngine, RecoveryAction},
+    events::{AgentEvent, AgentObserver, NoopObserver},
     hooks::{HookContext, HookDecision, HookDispatcher, HookEvent},
-    permission::{PermissionBehavior, PermissionManager},
+    permission::{PermissionBehavior, PermissionDecision, PermissionManager},
     types::toon_table,
 };
 
@@ -104,6 +105,7 @@ pub struct ToolRegistry {
     #[cfg(feature = "mcp")]
     mcp: Option<Arc<McpToolRouter>>,
     context: Arc<RwLock<ToolContext>>,
+    observer: Arc<dyn AgentObserver>,
 }
 
 #[async_trait]
@@ -151,6 +153,7 @@ impl ToolRegistry {
             #[cfg(feature = "mcp")]
             mcp: None,
             context: Arc::new(RwLock::new(ToolContext::default())),
+            observer: Arc::new(NoopObserver),
         }
     }
 
@@ -168,6 +171,7 @@ impl ToolRegistry {
             #[cfg(feature = "mcp")]
             mcp: None,
             context: Arc::new(RwLock::new(ToolContext::default())),
+            observer: Arc::new(NoopObserver),
         }
     }
 
@@ -181,6 +185,11 @@ impl ToolRegistry {
         let mut registry = Self::with_permissions_and_hooks(permissions, hooks, recovery);
         registry.mcp = Some(mcp);
         registry
+    }
+
+    pub(crate) fn with_observer(mut self, observer: Arc<dyn AgentObserver>) -> Self {
+        self.observer = observer;
+        self
     }
 
     /// Registers a boxed/shared [`ToonTool`] instance in this registry.
@@ -410,11 +419,20 @@ impl ToolRegistry {
             };
             if let Some(handler) = ask_handler.2 {
                 let request = PermissionManager::build_request(name, &effective_payload);
+                self.observer.on_event(AgentEvent::PermissionRequested {
+                    tool_name: request.tool_name.clone(),
+                    preview: request.payload_preview.clone(),
+                });
                 let decision = handler.request_permission(request).await?;
                 let mut permissions = permissions.lock().map_err(|error| {
                     anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
                 })?;
-                let allowed = permissions.record_decision(name, decision)?;
+                let allowed = permissions.record_decision(name, &effective_payload, decision)?;
+                self.observer.on_event(AgentEvent::PermissionResolved {
+                    tool_name: name.to_owned(),
+                    allowed,
+                    always_allow: matches!(decision, PermissionDecision::AlwaysAllow),
+                });
                 if !allowed {
                     info!(tool = name, "Tool call denied by user");
                 }
@@ -453,29 +471,36 @@ impl ToolRegistry {
         let started_at = Instant::now();
         let result = if allowed {
             if matches!(name, "read_file" | "write_file" | "edit_file")
-                && context.worktree_lane_root.is_some()
-                && context.worktree_lane.is_some()
+                && ((context.worktree_lane_root.is_some() && context.worktree_lane.is_some())
+                    || context.workspace_root.is_some())
             {
                 if let Ok(requested_path) =
                     crate::types::parse_toon_field(&effective_payload, name, "path")
                 {
-                    if let Err(containment_err) = file::resolve_file_path_for_context(
+                    match file::resolve_file_path_for_context(
                         &requested_path,
                         context,
                         name == "write_file",
                     )
                     .await
                     {
-                        Err(containment_err)
-                    } else {
-                        tool.execute(&effective_payload)
+                        Err(containment_err) => Err(containment_err),
+                        Ok(_) => {
+                            file::with_workspace_root(
+                                context.workspace_root.clone(),
+                                tool.execute(&effective_payload),
+                            )
                             .instrument(span.clone())
                             .await
+                        }
                     }
                 } else {
-                    tool.execute(&effective_payload)
-                        .instrument(span.clone())
-                        .await
+                    file::with_workspace_root(
+                        context.workspace_root.clone(),
+                        tool.execute(&effective_payload),
+                    )
+                    .instrument(span.clone())
+                    .await
                 }
             } else {
                 tool.execute(&effective_payload)
@@ -681,7 +706,11 @@ impl ToolRegistry {
                 let mut manager = permissions.lock().map_err(|error| {
                     anyhow::anyhow!("Permission manager mutex is poisoned: {error}")
                 })?;
-                let allowed = manager.record_decision(&registered.exposed_name, decision)?;
+                let allowed = manager.record_decision(
+                    &registered.exposed_name,
+                    &manager_payload,
+                    decision,
+                )?;
                 (allowed, (!allowed).then_some("Denied by user".to_owned()))
             } else {
                 (ask_handler.0, ask_handler.1)

@@ -454,7 +454,9 @@ impl Agent {
             Arc::clone(&runtime.hooks),
             Arc::clone(&runtime.recovery),
         );
-        tools = tools.with_context(Arc::clone(&runtime.tool_context));
+        tools = tools
+            .with_context(Arc::clone(&runtime.tool_context))
+            .with_observer(Arc::clone(&runtime.observer));
         for tool in &allowed_tools {
             match tool.as_str() {
                 "select_system_prompt" => tools.register(
@@ -679,6 +681,11 @@ impl Agent {
         self.tools.set_worktree_lane(lane, root);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_client_for_tests(&mut self, client: Arc<dyn ChatCompletionClient>) {
+        self.client = client;
+    }
+
     /// Executes a prompt and returns the full [`AgentRun`] (final answer,
     /// tool call trajectory, and run metadata) without exposing benchmark state.
     ///
@@ -723,6 +730,7 @@ impl Agent {
             .await;
         if submitted.decision == HookDecision::Deny {
             self.hooks.session_end().await;
+            self.observer.on_event(AgentEvent::SessionEnded);
             bail!(
                 "Prompt denied by hook: {}",
                 submitted

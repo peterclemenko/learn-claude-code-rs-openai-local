@@ -213,3 +213,22 @@ fn current_traceparent() -> Option<String> {
         if span_context.is_sampled() { 1 } else { 0 }
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HookPayloadFormat, parse_hook_response};
+
+    #[test]
+    fn parse_hook_response_accepts_valid_and_rejects_malformed_json_and_ron() {
+        let json =
+            parse_hook_response(&HookPayloadFormat::Json, r#"{"decision":"allow"}"#).unwrap();
+        assert_eq!(json.decision.as_deref(), Some("allow"));
+
+        let ron =
+            parse_hook_response(&HookPayloadFormat::Ron, r#"(decision: Some("deny"))"#).unwrap();
+        assert_eq!(ron.decision.as_deref(), Some("deny"));
+
+        assert!(parse_hook_response(&HookPayloadFormat::Json, "{bad json").is_err());
+        assert!(parse_hook_response(&HookPayloadFormat::Ron, "(bad ron").is_err());
+    }
+}

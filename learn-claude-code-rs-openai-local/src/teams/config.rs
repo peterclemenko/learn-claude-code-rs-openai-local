@@ -475,8 +475,55 @@ fn validate_url(label: &str, value: &str, schemes: &[&str]) -> Result<()> {
             url.scheme()
         );
     }
-    if url.host_str().is_none() {
+    let Some(host) = url.host_str() else {
         bail!("{label} URL '{value}' must include a host");
+    };
+    if matches!(url.scheme(), "http" | "https") {
+        let lower = host.to_ascii_lowercase();
+        if lower == "metadata.google.internal"
+            || lower == "metadata"
+            || lower.starts_with("169.254.")
+        {
+            bail!("{label} URL '{value}' targets blocked link-local/metadata host '{host}'");
+        }
+        if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>()
+            && v4.is_link_local()
+        {
+            bail!("{label} URL '{value}' targets blocked link-local IP '{host}'");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{A2aPeer, validate_a2a_peer};
+
+    #[test]
+    fn validate_a2a_peer_rejects_metadata_and_link_local_urls() {
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+        ] {
+            let peer = A2aPeer {
+                name: "peer-1".to_owned(),
+                url: bad_url.to_owned(),
+                discovery_url: None,
+                role: "worker".to_owned(),
+            };
+            assert!(
+                validate_a2a_peer(&peer).is_err(),
+                "expected err for {bad_url}"
+            );
+        }
+
+        let good_peer = A2aPeer {
+            name: "peer-1".to_owned(),
+            url: "http://127.0.0.1:8080/a2a".to_owned(),
+            discovery_url: Some("https://agent.example.com/.well-known/agent.json".to_owned()),
+            role: "worker".to_owned(),
+        };
+        validate_a2a_peer(&good_peer).unwrap();
+    }
 }

@@ -342,7 +342,7 @@ impl PermissionManager {
             active_profile: None,
             mode_override: None,
             consecutive_denials: 0,
-            bash_safety_rules: Vec::new(),
+            bash_safety_rules: make_bash_safety_rules().unwrap_or_default(),
             handler,
         }
     }
@@ -577,6 +577,7 @@ impl PermissionManager {
     pub(crate) fn record_decision(
         &mut self,
         tool_name: &str,
+        payload: &str,
         decision: PermissionDecision,
     ) -> Result<bool> {
         match decision {
@@ -595,7 +596,8 @@ impl PermissionManager {
                 Ok(false)
             }
             PermissionDecision::AlwaysAllow => {
-                self.add_allow_rule(tool_name)?;
+                let pattern = scoped_allow_pattern(tool_name, payload);
+                self.add_allow_rule_with_pattern(tool_name, &pattern)?;
                 self.consecutive_denials = 0;
                 Ok(true)
             }
@@ -700,7 +702,12 @@ impl PermissionManager {
         Ok(())
     }
 
+    #[cfg(test)]
     fn add_allow_rule(&mut self, tool_name: &str) -> Result<()> {
+        self.add_allow_rule_with_pattern(tool_name, "*")
+    }
+
+    fn add_allow_rule_with_pattern(&mut self, tool_name: &str, pattern: &str) -> Result<()> {
         let config = self
             .tool_configs
             .entry(tool_name.to_owned())
@@ -713,7 +720,7 @@ impl PermissionManager {
         let mut updated = config.clone();
         updated.rules.push(PermissionRule {
             action: PermissionAction::Allow,
-            pattern: "*".to_owned(),
+            pattern: pattern.to_owned(),
             reason: "Always allowed by user".to_owned(),
         });
 
@@ -792,6 +799,29 @@ fn matching_rule<'a>(
         .find(|rule| rule.action == action && WildMatch::new(&rule.pattern).matches(value))
 }
 
+fn scoped_allow_pattern(tool_name: &str, payload: &str) -> String {
+    if matches!(tool_name, "bash" | "background_run" | "shell_exec")
+        && let Ok(command) = permission_value(tool_name, payload)
+        && let Some(exe) = command.split_whitespace().next()
+        && !exe.is_empty()
+    {
+        return format!("{exe} *");
+    }
+    if matches!(tool_name, "read_file" | "write_file" | "edit_file")
+        && let Ok(path) = permission_value(tool_name, payload)
+    {
+        if let Some(parent) = Path::new(&path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return format!("{}/*", parent.to_string_lossy());
+        }
+        if !path.is_empty() {
+            return path;
+        }
+    }
+    "*".to_owned()
+}
+
 fn permission_value(tool_name: &str, payload: &str) -> Result<String> {
     #[cfg(feature = "process-tools")]
     if tool_name == "shell_exec" {
@@ -807,10 +837,15 @@ fn permission_value(tool_name: &str, payload: &str) -> Result<String> {
 
 fn make_bash_safety_rules() -> Result<Vec<SafetyRule>> {
     [
-        ("sudo", r"\bsudo\b", true),
-        ("recursive_rm", r"\brm\s+(-[a-zA-Z]*)?r", true),
-        ("shell_metacharacters", r"[;&|`$]", false),
+        ("sudo", r"\b(sudo|doas|pkexec)\b", true),
+        (
+            "recursive_rm",
+            r"\brm\b[^\n]*(\s-[a-zA-Z]*[rR]|\s--recursive\b)",
+            true,
+        ),
+        ("shell_metacharacters", r"[;&|`$\n\r]", false),
         ("command_substitution", r"\$\(", false),
+        ("process_substitution", r"[<>]\(", false),
         ("ifs_assignment", r"\bIFS\s*=", false),
     ]
     .into_iter()
@@ -1251,6 +1286,66 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn always_allow_scopes_shell_and_file_rules_instead_of_blanket_wildcard() {
+        let mut manager = PermissionManager::default_embedded(std::sync::Arc::new(
+            super::DenyAllPermissionHandler,
+        ));
+        assert!(
+            manager
+                .record_decision(
+                    "bash",
+                    r#"{"command":"git status"}"#,
+                    super::PermissionDecision::AlwaysAllow,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            manager.check("bash", r#"{"command":"git diff"}"#).0,
+            PermissionBehavior::Allow
+        );
+        assert_eq!(
+            manager
+                .check("bash", r#"{"command":"curl https://example.com"}"#)
+                .0,
+            PermissionBehavior::Ask
+        );
+    }
+
+    #[test]
+    fn hardened_bash_safety_rules_catch_flag_splitting_and_newlines() {
+        let mut manager = PermissionManager::default_embedded(std::sync::Arc::new(
+            super::DenyAllPermissionHandler,
+        ));
+        manager.handle_command("/mode default").unwrap();
+        // Force safety rules even without config/permissions on disk
+        manager.bash_safety_rules = super::make_bash_safety_rules().unwrap();
+        manager.active_profile = Some(super::ProfileConfig {
+            name: "strict-test".to_owned(),
+            description: "test".to_owned(),
+            fallback_mode: super::PermissionMode::Default,
+            enforce_strict_bash_checks: true,
+        });
+
+        for denied in [
+            r#"{"command":"rm -f -r /tmp/x"}"#,
+            r#"{"command":"rm -R /tmp/x"}"#,
+            r#"{"command":"rm --recursive /tmp/x"}"#,
+            r#"{"command":"doas id"}"#,
+        ] {
+            let (behavior, _) = manager.check("bash", denied);
+            assert_eq!(
+                behavior,
+                PermissionBehavior::Deny,
+                "expected deny for {denied}"
+            );
+        }
+
+        let (newline_behavior, _) =
+            manager.check("bash", "{\"command\":\"echo ok\\nrm -f /tmp/x\"}");
+        assert_eq!(newline_behavior, PermissionBehavior::Ask);
     }
 
     #[cfg(feature = "mcp")]

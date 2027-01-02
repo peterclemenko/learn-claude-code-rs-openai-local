@@ -710,6 +710,7 @@ async fn send_a2a(
                 endpoint.target.trim_start_matches('/')
             )
         };
+    validate_outbound_http_url(&target_url)?;
     let mut req = http.post(&target_url).json(envelope);
     if let Some(token) = endpoint.auth_token() {
         req = req.bearer_auth(token);
@@ -776,6 +777,51 @@ async fn send_mcp(
         error: None,
         deduplicated: false,
     })
+}
+
+fn validate_outbound_http_url(raw_url: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .with_context(|| format!("Invalid outbound HTTP URL '{raw_url}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("Unsupported outbound URL scheme '{}'", parsed.scheme());
+    }
+    if let Some(host) = parsed.host_str() {
+        let lower = host.to_ascii_lowercase();
+        if lower == "metadata.google.internal"
+            || lower == "metadata"
+            || lower.starts_with("169.254.")
+        {
+            bail!("Blocked outbound request to link-local/metadata host '{host}'");
+        }
+        if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>()
+            && v4.is_link_local()
+        {
+            bail!("Blocked outbound request to link-local IP '{host}'");
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::validate_outbound_http_url;
+
+    #[test]
+    fn outbound_http_url_validation_blocks_metadata_and_non_http_schemes() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                validate_outbound_http_url(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+        assert!(validate_outbound_http_url("http://127.0.0.1:11434/a2a").is_ok());
+        assert!(validate_outbound_http_url("https://agent.example.com/a2a").is_ok());
+    }
 }
 
 // ============================================================================

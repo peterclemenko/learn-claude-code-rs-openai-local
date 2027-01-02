@@ -1,4 +1,6 @@
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use s20_tool_refactor::{ToolRisk, ToonToolInput};
 use serde::{Deserialize, Serialize};
@@ -22,8 +24,51 @@ pub struct BashInput {
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 const OUTPUT_TRUNCATION_MARKER: &str = "...[truncated at 64 KiB]";
+const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct BashTool;
+
+impl BashTool {
+    async fn execute_with_timeout(&self, payload: &str, timeout: Duration) -> Result<String> {
+        let command = parse_toon_field(payload, self.name(), "command")?;
+        let mut process = Command::new("bash");
+        process.arg("-lc").arg(command);
+        process.stdout(std::process::Stdio::piped());
+        process.stderr(std::process::Stdio::piped());
+        process.kill_on_drop(true);
+        if let Some(cwd) = crate::acp::current_session_cwd() {
+            process.current_dir(cwd);
+        }
+        let mut child = process.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Bash child stdout was not captured"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Bash child stderr was not captured"))?;
+        let run = async {
+            let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
+                tokio::try_join!(read_bounded(stdout), read_bounded(stderr))?;
+            let status = child.wait().await?;
+            Ok::<_, anyhow::Error>((stdout, stdout_truncated, stderr, stderr_truncated, status))
+        };
+        let (stdout, stdout_truncated, stderr, stderr_truncated, status) =
+            tokio::time::timeout(timeout, run).await.with_context(|| {
+                format!("Bash command timed out after {}s", timeout.as_secs())
+            })??;
+        let exit_code = status.code().unwrap_or(-1).to_string();
+
+        Ok(bounded_command_result(
+            &exit_code,
+            &stdout,
+            &stderr,
+            stdout_truncated,
+            stderr_truncated,
+        ))
+    }
+}
 
 #[async_trait]
 impl ToonTool for BashTool {
@@ -49,36 +94,8 @@ impl ToonTool for BashTool {
 
     #[instrument(name = "tool.bash.execute", skip(self, payload))]
     async fn execute(&self, payload: &str) -> Result<String> {
-        let command = parse_toon_field(payload, self.name(), "command")?;
-        let mut process = Command::new("bash");
-        process.arg("-lc").arg(command);
-        process.stdout(std::process::Stdio::piped());
-        process.stderr(std::process::Stdio::piped());
-        process.kill_on_drop(true);
-        if let Some(cwd) = crate::acp::current_session_cwd() {
-            process.current_dir(cwd);
-        }
-        let mut child = process.spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Bash child stdout was not captured"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Bash child stderr was not captured"))?;
-        let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
-            tokio::try_join!(read_bounded(stdout), read_bounded(stderr),)?;
-        let status = child.wait().await?;
-        let exit_code = status.code().unwrap_or(-1).to_string();
-
-        Ok(bounded_command_result(
-            &exit_code,
-            &stdout,
-            &stderr,
-            stdout_truncated,
-            stderr_truncated,
-        ))
+        self.execute_with_timeout(payload, DEFAULT_BASH_TIMEOUT)
+            .await
     }
 }
 
@@ -187,6 +204,18 @@ mod tests {
         assert!(result.matches("[truncated at 64 KiB]").count() >= 2);
         assert!(result.contains("out"));
         assert!(result.contains("err"));
+    }
+
+    #[tokio::test]
+    async fn bash_tool_times_out_hanging_commands() {
+        let err = BashTool
+            .execute_with_timeout(
+                r#"{"command":"sleep 5"}"#,
+                std::time::Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 
     #[test]

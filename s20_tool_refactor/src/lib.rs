@@ -139,6 +139,8 @@ pub struct ToolContext {
     pub worktree_lane: Option<String>,
     /// Canonical or configured `s18` worktree lane root directory.
     pub worktree_lane_root: Option<PathBuf>,
+    /// Optional sandboxed workspace root directory for file tools outside ACP mode.
+    pub workspace_root: Option<PathBuf>,
     /// Active inference profile name (e.g. `"local_gpu"`, `"iOS_ai_local"`).
     pub inference_profile: Option<String>,
     /// Distributed trace identifier for cross-subsystem correlation.
@@ -194,6 +196,13 @@ impl ToolContext {
     #[must_use]
     pub fn with_worktree_lane_root(mut self, lane_root: impl Into<PathBuf>) -> Self {
         self.worktree_lane_root = Some(lane_root.into());
+        self
+    }
+
+    /// Attaches a sandboxed workspace root directory for file tool containment.
+    #[must_use]
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
         self
     }
 

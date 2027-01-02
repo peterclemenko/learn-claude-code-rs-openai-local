@@ -145,3 +145,73 @@ where
         (self.callback)(event);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{AgentEvent, AgentObserver, CallbackObserver, ChannelObserver, NoopObserver};
+
+    #[test]
+    fn agent_events_round_trip_through_serde_json() {
+        let events = vec![
+            AgentEvent::SessionStarted,
+            AgentEvent::TurnStarted { turn: 1 },
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool_name: "device_status".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            AgentEvent::ToolCallCompleted {
+                call_id: "call-1".to_owned(),
+                tool_name: "device_status".to_owned(),
+                output: "ok".to_owned(),
+                duration_ms: 12,
+                succeeded: true,
+            },
+            AgentEvent::PermissionRequested {
+                tool_name: "device_status".to_owned(),
+                preview: "{}".to_owned(),
+            },
+            AgentEvent::PermissionResolved {
+                tool_name: "device_status".to_owned(),
+                allowed: true,
+                always_allow: false,
+            },
+            AgentEvent::CompactionTriggered {
+                before_tokens: 1000,
+                after_tokens: 250,
+            },
+            AgentEvent::AssistantMessage {
+                turn: 1,
+                content: "done".to_owned(),
+            },
+            AgentEvent::TurnCompleted { turn: 1 },
+            AgentEvent::SessionEnded,
+        ];
+
+        let encoded = serde_json::to_string(&events).unwrap();
+        let decoded: Vec<AgentEvent> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, events);
+    }
+
+    #[test]
+    fn channel_callback_and_noop_observers_deliver_events() {
+        let (channel_obs, mut rx) = ChannelObserver::channel();
+        channel_obs.on_event(AgentEvent::SessionStarted);
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::SessionStarted);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let callback_obs = CallbackObserver::new(move |event| {
+            recorded_clone.lock().unwrap().push(event);
+        });
+        callback_obs.on_event(AgentEvent::TurnStarted { turn: 2 });
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[AgentEvent::TurnStarted { turn: 2 }]
+        );
+
+        NoopObserver.on_event(AgentEvent::SessionEnded);
+    }
+}

@@ -26,6 +26,11 @@ test-all: test-proptest test-otel
 test-proptest:
     PROPTEST_CASES="${PROPTEST_CASES:-256}" nix develop --command cargo test --offline --test proptest_boundaries
 
+# Run minimal embedded/mobile feature tests and sample app
+test-embedded:
+    nix develop --command cargo test -p learn-claude-code-rs-openai-local --no-default-features --lib -- --test-threads=1
+    nix develop --command cargo run -p learn-claude-code-rs-openai-local --example embedded_app --no-default-features
+
 # Run clippy checks across all packages and targets
 lint:
     nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings

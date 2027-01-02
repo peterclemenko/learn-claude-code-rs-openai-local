@@ -206,6 +206,17 @@ impl ToonTool for EditFileTool {
     }
 }
 
+tokio::task_local! {
+    static TASK_WORKSPACE_ROOT: Option<PathBuf>;
+}
+
+pub(crate) async fn with_workspace_root<F: std::future::Future>(
+    root: Option<PathBuf>,
+    fut: F,
+) -> F::Output {
+    TASK_WORKSPACE_ROOT.scope(root, fut).await
+}
+
 pub(crate) async fn resolve_file_path_for_context(
     requested: &str,
     context: &ToolContext,
@@ -218,11 +229,18 @@ pub(crate) async fn resolve_file_path_for_context(
         let lane_dir = resolve_contained_lane_path(lane_root, lane)?;
         return resolve_file_path_under_root(requested, Some(&lane_dir), allow_missing).await;
     }
+    if let Some(workspace_root) = context.workspace_root.as_deref() {
+        return resolve_file_path_under_root(requested, Some(workspace_root), allow_missing).await;
+    }
     resolve_file_path(requested, allow_missing).await
 }
 
 async fn resolve_file_path(requested: &str, allow_missing: bool) -> Result<PathBuf> {
-    let root = crate::acp::current_session_cwd();
+    let root = TASK_WORKSPACE_ROOT
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .or_else(crate::acp::current_session_cwd);
     resolve_file_path_under_root(requested, root.as_deref(), allow_missing).await
 }
 
@@ -426,6 +444,41 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "secret");
         fs::remove_file(outside_file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_root_context_rejects_traversal_and_outside_absolute_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "top-secret").unwrap();
+
+        let ctx = super::ToolContext::default().with_workspace_root(workspace.path());
+        let rel_err = super::resolve_file_path_for_context("../secret.txt", &ctx, false)
+            .await
+            .unwrap_err();
+        assert!(
+            rel_err
+                .to_string()
+                .contains("outside the session workspace")
+                || rel_err.to_string().contains("Failed to resolve"),
+            "unexpected error: {rel_err:#}"
+        );
+
+        let abs_err =
+            super::resolve_file_path_for_context(outside_file.to_str().unwrap(), &ctx, false)
+                .await
+                .unwrap_err();
+        assert!(
+            abs_err
+                .to_string()
+                .contains("outside the session workspace")
+        );
+
+        let inside_path = super::resolve_file_path_for_context("ok.txt", &ctx, true)
+            .await
+            .unwrap();
+        assert!(inside_path.starts_with(fs::canonicalize(workspace.path()).unwrap()));
     }
 
     #[tokio::test]

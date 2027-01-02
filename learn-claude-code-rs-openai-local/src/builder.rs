@@ -44,6 +44,7 @@ pub struct AgentBuilder {
     extra_tools: Vec<Arc<dyn ToonTool>>,
     hooks: Option<HookDispatcher>,
     context_window_provider: Option<Arc<dyn ContextWindowProvider>>,
+    workspace_root: Option<std::path::PathBuf>,
 }
 
 impl AgentBuilder {
@@ -62,6 +63,7 @@ impl AgentBuilder {
             extra_tools: Vec::new(),
             hooks: None,
             context_window_provider: None,
+            workspace_root: None,
         }
     }
 
@@ -155,6 +157,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Confines file tools (`read_file`, `write_file`, `edit_file`) to `root`.
+    pub fn workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
     /// Overrides the [`HookDispatcher`] (defaults to disabled hooks).
     #[allow(dead_code)]
     pub(crate) fn hooks(mut self, hooks: HookDispatcher) -> Self {
@@ -181,6 +189,14 @@ impl AgentBuilder {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut config = self.config;
+        anyhow::ensure!(
+            config.max_turns > 0,
+            "Agent max_turns must be greater than zero"
+        );
+        anyhow::ensure!(
+            !config.model.trim().is_empty() || self.inference_config.is_some(),
+            "Agent model must not be empty when no InferenceConfig is provided"
+        );
         self.compaction_config.validate()?;
 
         let (client, inference_profile): (Arc<dyn ChatCompletionClient>, Option<String>) =
@@ -246,6 +262,7 @@ impl AgentBuilder {
         )?);
         let mut tool_context = s20_tool_refactor::ToolContext::default();
         tool_context.inference_profile = inference_profile;
+        tool_context.workspace_root = self.workspace_root;
         let tool_context = Arc::new(std::sync::RwLock::new(tool_context));
 
         let runtime = AgentRuntime {
@@ -289,13 +306,24 @@ impl AgentBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
 
     use anyhow::Result;
+    use async_openai::types::chat::{
+        ChatChoice, ChatCompletionMessageToolCalls, ChatCompletionResponseMessage,
+        CreateChatCompletionRequest, CreateChatCompletionResponse, FinishReason, FunctionCall,
+        Role,
+    };
     use async_trait::async_trait;
 
     use super::AgentBuilder;
-    use crate::{AllowAllPermissionHandler, ChannelObserver, ToonTool};
+    use crate::{
+        AgentEvent, AllowAllPermissionHandler, CallbackPermissionHandler, ChannelObserver,
+        PermissionDecision, ToonTool, agent::ChatCompletionClient,
+    };
 
     struct PingTool;
 
@@ -322,6 +350,76 @@ mod tests {
         }
     }
 
+    struct ScriptedClient {
+        responses: Mutex<VecDeque<CreateChatCompletionResponse>>,
+    }
+
+    impl ScriptedClient {
+        fn new(responses: Vec<CreateChatCompletionResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ChatCompletionClient for ScriptedClient {
+        async fn complete(
+            &self,
+            _request: CreateChatCompletionRequest,
+        ) -> Result<CreateChatCompletionResponse> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("No scripted responses remaining"))
+        }
+    }
+
+    #[allow(deprecated)]
+    fn mock_response(
+        content: Option<&str>,
+        tool_calls: Vec<ChatCompletionMessageToolCalls>,
+    ) -> CreateChatCompletionResponse {
+        CreateChatCompletionResponse {
+            id: "resp-1".to_owned(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatCompletionResponseMessage {
+                    role: Role::Assistant,
+                    content: content.map(str::to_owned),
+                    tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                    refusal: None,
+                    audio: None,
+                    function_call: None,
+                    annotations: None,
+                },
+                finish_reason: Some(FinishReason::Stop),
+                logprobs: None,
+            }],
+            created: 0,
+            model: "mock".to_owned(),
+            service_tier: None,
+            system_fingerprint: None,
+            object: "chat.completion".to_owned(),
+            usage: None,
+            metadata: None,
+            moderation: None,
+        }
+    }
+
+    fn ping_tool_call(id: &str) -> ChatCompletionMessageToolCalls {
+        ChatCompletionMessageToolCalls::Function(
+            async_openai::types::chat::ChatCompletionMessageToolCall {
+                id: id.to_owned(),
+                function: FunctionCall {
+                    name: "mobile_ping".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            },
+        )
+    }
+
     #[tokio::test]
     async fn embedded_builder_builds_without_disk_configs() -> Result<()> {
         let (observer, mut rx) = ChannelObserver::channel();
@@ -335,8 +433,172 @@ mod tests {
         assert!(summary.contains("mobile_ping"));
         agent.session_start().await;
         agent.session_end().await;
-        assert_eq!(rx.recv().await, Some(crate::AgentEvent::SessionStarted));
-        assert_eq!(rx.recv().await, Some(crate::AgentEvent::SessionEnded));
+        assert_eq!(rx.recv().await, Some(AgentEvent::SessionStarted));
+        assert_eq!(rx.recv().await, Some(AgentEvent::SessionEnded));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_agent_emits_turn_and_tool_events_and_respects_permission_handler()
+    -> Result<()> {
+        let (observer, mut rx) = ChannelObserver::channel();
+        let client = Arc::new(ScriptedClient::new(vec![
+            mock_response(None, vec![ping_tool_call("call-1")]),
+            mock_response(Some("Ping succeeded."), vec![]),
+        ]));
+        let mut agent = AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "mock")
+            .observer(observer)
+            .permission_handler(Arc::new(CallbackPermissionHandler::new(|req| {
+                assert_eq!(req.tool_name, "mobile_ping");
+                PermissionDecision::AllowOnce
+            })))
+            .with_tool(PingTool)
+            .build()?;
+        agent.set_client_for_tests(client);
+
+        let run = agent.run("ping").await?;
+        assert_eq!(run.final_answer, "Ping succeeded.");
+        assert_eq!(run.tool_calls.len(), 1);
+        assert_eq!(run.tool_calls[0].output, "pong");
+
+        let mut collected = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            collected.push(ev);
+        }
+        assert!(matches!(
+            collected.first(),
+            Some(AgentEvent::SessionStarted)
+        ));
+        assert!(collected.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallStarted { tool_name, .. } if tool_name == "mobile_ping"
+        )));
+        assert!(collected.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallCompleted { tool_name, succeeded: true, .. } if tool_name == "mobile_ping"
+        )));
+        assert!(collected.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { content, .. } if content == "Ping succeeded."
+        )));
+        assert!(matches!(collected.last(), Some(AgentEvent::SessionEnded)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_agent_defaults_to_deny_all_permission_handler() -> Result<()> {
+        let client = Arc::new(ScriptedClient::new(vec![
+            mock_response(None, vec![ping_tool_call("call-deny")]),
+            mock_response(Some("Tool was denied."), vec![]),
+        ]));
+        let mut agent = AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "mock")
+            .with_tool(PingTool)
+            .build()?;
+        agent.set_client_for_tests(client);
+
+        let run = agent.run("ping").await?;
+        assert_eq!(run.tool_calls.len(), 1);
+        assert!(run.tool_calls[0].output.contains("Denied"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_builder_rejects_zero_max_turns_and_empty_model() {
+        let mut zero_turns = crate::AgentRonConfig::minimal("http://127.0.0.1:11434/v1", "", "m");
+        zero_turns.max_turns = 0;
+        assert!(AgentBuilder::new(zero_turns).build().is_err());
+
+        assert!(
+            AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "   ")
+                .build()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_mode_max_turns_and_empty_choices_still_emit_session_ended() -> Result<()> {
+        // 1. max_turns exceeded
+        let (observer, mut rx) = ChannelObserver::channel();
+        let client = Arc::new(ScriptedClient::new(vec![mock_response(
+            None,
+            vec![ping_tool_call("call-loop")],
+        )]));
+        let mut cfg = crate::AgentRonConfig::minimal("http://127.0.0.1:11434/v1", "", "mock");
+        cfg.max_turns = 1;
+        let mut agent = AgentBuilder::new(cfg)
+            .observer(observer)
+            .permission_handler(Arc::new(AllowAllPermissionHandler))
+            .with_tool(PingTool)
+            .build()?;
+        agent.set_client_for_tests(client);
+        let err = agent.run("loop").await.unwrap_err();
+        assert!(err.to_string().contains("max_turns"));
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(matches!(events.first(), Some(AgentEvent::SessionStarted)));
+        assert!(matches!(events.last(), Some(AgentEvent::SessionEnded)));
+
+        // 2. Empty choices from provider
+        let (observer2, mut rx2) = ChannelObserver::channel();
+        #[allow(deprecated)]
+        let empty_choices = CreateChatCompletionResponse {
+            id: "empty".to_owned(),
+            choices: vec![],
+            created: 0,
+            model: "mock".to_owned(),
+            service_tier: None,
+            system_fingerprint: None,
+            object: "chat.completion".to_owned(),
+            usage: None,
+            metadata: None,
+            moderation: None,
+        };
+        let mut agent2 = AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "mock")
+            .observer(observer2)
+            .build()?;
+        agent2.set_client_for_tests(Arc::new(ScriptedClient::new(vec![empty_choices])));
+        let err2 = agent2.run("hello").await.unwrap_err();
+        assert!(err2.to_string().contains("no completion choices"));
+        let mut events2 = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            events2.push(ev);
+        }
+        assert!(matches!(events2.first(), Some(AgentEvent::SessionStarted)));
+        assert!(matches!(events2.last(), Some(AgentEvent::SessionEnded)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permission_requested_and_resolved_events_are_emitted() -> Result<()> {
+        let (observer, mut rx) = ChannelObserver::channel();
+        let client = Arc::new(ScriptedClient::new(vec![
+            mock_response(None, vec![ping_tool_call("call-perm")]),
+            mock_response(Some("ok"), vec![]),
+        ]));
+        let mut agent = AgentBuilder::minimal("http://127.0.0.1:11434/v1", "", "mock")
+            .observer(observer)
+            .permission_handler(Arc::new(CallbackPermissionHandler::new(|_| {
+                PermissionDecision::AllowOnce
+            })))
+            .with_tool(PingTool)
+            .build()?;
+        agent.set_client_for_tests(client);
+        agent.run("ping").await?;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::PermissionRequested { tool_name, .. } if tool_name == "mobile_ping"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::PermissionResolved { tool_name, allowed: true, always_allow: false } if tool_name == "mobile_ping"
+        )));
         Ok(())
     }
 }

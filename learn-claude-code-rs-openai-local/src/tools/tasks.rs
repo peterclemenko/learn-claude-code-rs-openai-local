@@ -476,4 +476,19 @@ mod tests {
         drop(create);
         std::fs::remove_dir_all(path).unwrap();
     }
+
+    #[tokio::test]
+    async fn task_tools_reject_missing_required_fields_and_unknown_ids() {
+        let (backend, path) = backend();
+        let create = TaskManagementTool::create(Arc::clone(&backend));
+        assert!(create.execute("{}").await.is_err());
+
+        let get = TaskManagementTool::get(Arc::clone(&backend));
+        let missing = get.execute(r#"{"id":"nonexistent-id"}"#).await;
+        assert!(missing.is_err() || missing.unwrap().contains("false"));
+
+        drop(create);
+        drop(get);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

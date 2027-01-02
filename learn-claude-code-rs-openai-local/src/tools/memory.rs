@@ -211,4 +211,12 @@ mod tests {
             "memories[0]{id,category,content,tags,scope,metadata,created_at}:"
         );
     }
+
+    #[tokio::test]
+    async fn memory_tool_rejects_unknown_action_and_missing_fields() {
+        let tool = MemoryTool::new(Arc::new(NoopMemoryBackend));
+        assert!(tool.execute(r#"{"action":"drop_table"}"#).await.is_err());
+        assert!(tool.execute(r#"{"action":"remember"}"#).await.is_err());
+        assert!(tool.execute("not valid toon or json").await.is_err());
+    }
 }
